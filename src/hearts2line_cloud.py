@@ -1,0 +1,528 @@
+"""Loopback reader for verified GitHub snapshots held in SQLite memory."""
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from hashlib import sha256
+from html import escape
+from http.client import HTTPConnection, HTTPException
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+from secrets import token_urlsafe
+import sqlite3
+from threading import Lock, Thread
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+import webbrowser
+
+from hearts2line_archive import ArchiveError, HOSTS, MANIFEST, load_shards, memory_shards, parse_manifest
+from hearts2line_cloud_sync import (TOKEN_ENV, BranchChanged, GitHubWriter, UploadError, UploadUnconfirmed,
+                                   apply_round, collect_online, prepare_change)
+from hearts2line_data import Store
+from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
+from hearts2line_web_sync import CheckSummary, SyncStatus, read_summary, write_summary
+
+REPOSITORY = "FForzlee/Hearts2Line"
+BRANCH = "main"
+DEFAULT_PORT = 8766
+CHECK_PORT = 8767
+COMMIT_URL = f"https://api.github.com/repos/{REPOSITORY}/commits/{BRANCH}"
+IDENTITY = sha256(os.path.normcase(str(Path(__file__).resolve())).encode()).hexdigest()
+
+
+class CloudError(ValueError):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    version: str
+    manifest_sha256: str
+    counts: dict
+    store: Store
+    entries: dict
+
+
+class GitHubArchive:
+    def __init__(self, open_url=None):
+        self.open_url = open_url if open_url is not None else build_opener(NoRedirect()).open
+
+    def read(self, url, label, maximum):
+        request = Request(url, headers={"User-Agent": "Hearts2Line-Reader", "Cache-Control": "no-cache"})
+        try:
+            with self.open_url(request, timeout=12) as response:
+                data = response.read(maximum + 1)
+            if len(data) > maximum:
+                raise CloudError(f"{label}超出预期字节数。")
+            return data
+        except HTTPError as exc:
+            exc.close()
+            raise CloudError(f"GitHub 无法提供{label}（HTTP {exc.code}）。") from None
+        except (URLError, OSError, HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            detail = f"（{reason.errno}）" if isinstance(reason, OSError) and reason.errno else ""
+            raise CloudError(f"连接 GitHub 失败，无法读取{label}{detail}。请检查网络后重试。") from None
+
+    def version(self):
+        data = self.read(COMMIT_URL, "main 分支版本", 2 * 1024 * 1024)
+        try:
+            sha = json.loads(data)["sha"]
+        except (UnicodeError, ValueError, KeyError, TypeError, RecursionError):
+            raise CloudError("GitHub 返回的 main 提交信息无效。") from None
+        if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise CloudError("GitHub 返回的 main 提交 SHA 无效。")
+        return sha
+
+    def load(self, sha):
+        root = f"https://raw.githubusercontent.com/{REPOSITORY}/{sha}/archive/"
+        manifest = self.read(root + MANIFEST, "归档清单", 2 * 1024 * 1024)
+        entries = parse_manifest(manifest)
+        store = Store(":memory:", HOSTS, check_same_thread=False)
+        try:
+            counts = load_shards(entries, lambda name, size: self.read(root + name, f"分片 {name}", size), store)
+            counts["observations"] = store.db.execute("SELECT count(*) FROM event_observations").fetchone()[0]
+            store.db.execute("PRAGMA query_only = ON")
+            return Snapshot(sha, sha256(manifest).hexdigest(), counts, store, entries)
+        except BaseException:
+            store.close()
+            raise
+
+
+class CloudState:
+    def __init__(self, source, collector=None, writer=None, summary_path=None):
+        self.source = source
+        self.lock = Lock()
+        self.snapshot = None
+        self.error = None
+        self.loading = False
+        self.closed = False
+        self.collector = collector
+        self.writer = writer
+        self.summary_path = summary_path
+        self.check = SyncStatus(latest=read_summary(summary_path) if summary_path else None)
+        self.pending = None
+        self.uploading = False
+        self.upload_generation = 0
+        self.upload_status = ""
+        self.upload_error = ""
+
+    def start_refresh(self):
+        with self.lock:
+            if self.loading or self.closed or self.check.state == "running" or self.pending is not None:
+                return
+            self.loading = True
+            self.error = None
+            version = self.snapshot.version if self.snapshot else None
+            try:
+                Thread(target=self._refresh, args=(version,), daemon=True).start()
+            except RuntimeError:
+                self.loading = False
+                self.error = "无法启动云端加载，请重试。"
+
+    def _refresh(self, current):
+        replacement = None
+        problem = None
+        try:
+            sha = self.source.version()
+            if sha != current:
+                replacement = self.source.load(sha)
+        except CloudError as exc:
+            problem = str(exc)
+        except ArchiveError as exc:
+            problem = f"归档校验失败。{exc}"
+        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error):
+            problem = "归档读取或恢复失败，请重试。"
+        finally:
+            with self.lock:
+                if self.closed:
+                    if replacement:
+                        replacement.store.close()
+                else:
+                    if replacement:
+                        previous, self.snapshot = self.snapshot, replacement
+                        if previous:
+                            previous.store.close()
+                    self.error = problem
+                self.loading = False
+
+    def start_check(self, generation):
+        with self.lock:
+            if (self.collector is None or self.closed or self.loading or self.snapshot is None
+                    or self.check.state == "running" or generation != self.check.generation
+                    or self.pending is not None):
+                return
+            self.check = replace(self.check, generation=generation + 1, state="running")
+            self.upload_status = self.upload_error = ""
+            try:
+                Thread(target=self._check, args=(self.snapshot,), daemon=True).start()
+            except RuntimeError:
+                self._finish_check("failed", ())
+
+    def _finish_check(self, state, rows):
+        latest = CheckSummary(state, datetime.now(timezone.utc), rows)
+        failed = False
+        if self.summary_path:
+            try:
+                self.summary_path.parent.mkdir(parents=True, exist_ok=True)
+                write_summary(self.summary_path, latest)
+            except OSError:
+                failed = True
+        self.check = SyncStatus(self.check.generation, state, latest, failed)
+
+    def _check(self, original):
+        staged = None
+        change = None
+        state, rows = "failed", ()
+        try:
+            report = self.collector()
+            staged = Store(":memory:", HOSTS, check_same_thread=False)
+            with self.lock:
+                if self.closed:
+                    return
+                original.store.db.backup(staged.db)
+            before, _ = memory_shards(staged)
+            state, rows = apply_round(staged, report)
+            change = prepare_change(staged, before, original.entries)
+            counts = dict(original.counts)
+            if change is not None:
+                for name, query in {
+                    "confirmed": "SELECT count(*) FROM events WHERE platform_event_id IS NOT NULL",
+                    "pending": "SELECT count(*) FROM events WHERE platform_event_id IS NULL",
+                    "context": "SELECT count(*) FROM context",
+                    "members": "SELECT count(*) FROM members",
+                    "observations": "SELECT count(*) FROM event_observations",
+                }.items():
+                    counts[name] = staged.db.execute(query).fetchone()[0]
+                counts["undated"] = change.entries.get("undated.jsonl", {}).get("rows", 0)
+                counts["month_shards"] = len(change.entries) - 1 - int("undated.jsonl" in change.entries)
+            staged.db.execute("PRAGMA query_only = ON")
+            with self.lock:
+                if self.closed:
+                    return
+                self.snapshot = replace(original, store=staged, counts=counts)
+                staged = None
+                original.store.close()
+                if change is not None:
+                    self.pending = change
+                    self.uploading = True
+                    self.upload_generation += 1
+                    self.upload_status = "pending"
+                elif state != "failed":
+                    self.upload_status = "unchanged"
+                self._finish_check(state, rows)
+        except Exception:
+            # Suppress worker output and exception values, which may include source text.
+            with self.lock:
+                if not self.closed:
+                    self._finish_check("failed", ())
+            return
+        finally:
+            if staged is not None:
+                staged.close()
+        if change is not None:
+            self._publish(original, change)
+
+    def start_retry(self, generation):
+        with self.lock:
+            if self.closed or self.pending is None or self.uploading or generation != self.upload_generation:
+                return
+            self.uploading = True
+            self.upload_generation += 1
+            self.upload_status, self.upload_error = "pending", ""
+            try:
+                Thread(target=self._publish, args=(self.snapshot, self.pending),
+                       kwargs={"reconcile": True}, daemon=True).start()
+            except RuntimeError:
+                self.uploading = False
+                self.upload_status, self.upload_error = "failed", "无法启动重试，待上传数据已保留。"
+
+    def _save_or_confirm(self, original, change, manifest_sha, reconcile):
+        head = self.source.version()
+        if reconcile:
+            remote = self.source.load(head)
+            with closing(remote.store):
+                if remote.manifest_sha256 == manifest_sha and remote.entries == change.entries:
+                    return head
+                if head == original.version and remote.manifest_sha256 != original.manifest_sha256:
+                    raise UploadUnconfirmed("原基准的归档校验值已变化，无法确认远端状态。")
+        if head != original.version:
+            raise BranchChanged("远端分支已前进，当前内存内容仍保留。")
+        if self.writer is None:
+            raise UploadError("服务端尚未配置 GitHub 写入。")
+        saved = self.writer(original.version, change)
+        if not isinstance(saved, str) or not re.fullmatch(r"[a-f0-9]{40}", saved) or saved == original.version:
+            raise UploadUnconfirmed("未取得新提交的有效确认。")
+        return saved
+
+    def _publish(self, original, change, *, reconcile=False):
+        manifest_sha = sha256(change.files[MANIFEST]).hexdigest()
+        try:
+            saved = self._save_or_confirm(original, change, manifest_sha, reconcile)
+        except BranchChanged as exc:
+            outcome, detail = "conflict", str(exc)
+        except (CloudError, UploadUnconfirmed) as exc:
+            outcome, detail = "unconfirmed", str(exc)
+        except ArchiveError:
+            outcome, detail = "unconfirmed", "远端归档校验失败，无法确认是否已保存。"
+        except UploadError as exc:
+            outcome, detail = "failed", str(exc)
+        except Exception:
+            outcome, detail = "unconfirmed", "无法确认 GitHub 状态。"
+        else:
+            outcome, detail = "saved", ""
+        with self.lock:
+            if not self.closed and outcome == "saved":
+                self.snapshot = replace(self.snapshot, version=saved, entries=change.entries,
+                                        manifest_sha256=manifest_sha)
+                self.pending = None
+                self.error = None
+            self.upload_status, self.upload_error = outcome, detail
+            self.uploading = False
+
+    def close(self):
+        with self.lock:
+            self._close()
+
+    def _close(self):
+        self.closed = True
+        if self.snapshot:
+            self.snapshot.store.close()
+            self.snapshot = None
+        self.pending = None
+
+    def request_exit(self, discard_generation=None):
+        with self.lock:
+            if self.loading or self.uploading or self.check.state == "running":
+                return "busy", None
+            if discard_generation is not None:
+                if self.pending is None or discard_generation != self.upload_generation:
+                    return "stale", None
+            elif self.pending is not None:
+                return "confirm", self.upload_generation
+            self._close()
+            return "closed", None
+
+    def status(self):
+        with self.lock:
+            snap = self.snapshot
+            return {"loading": self.loading, "error": self.error,
+                    "version": snap.version if snap else None,
+                    "manifest_sha256": snap.manifest_sha256 if snap else None,
+                    "counts": snap.counts if snap else None,
+                    "checking": self.check.state == "running", "upload_status": self.upload_status,
+                    "pending": self.pending is not None, "uploading": self.uploading}
+
+    def page(self, query, token):
+        # Reading, replacement and closing share the same lock. Network IO never takes it.
+        with self.lock:
+            snap = self.snapshot
+            inner = render_timeline(snap.store, query, cloud=True) if snap else ""
+            action = "/refresh" + ("?" + query if query else "")
+            version_label = "基准版本" if self.pending else "当前版本"
+            version = f'<p>{version_label} <code>{snap.version}</code></p>' if snap else ""
+            message = self.error or ("正在从 GitHub 加载并校验归档…" if self.loading else "")
+            notice = f'<p role="status">{escape(message)}</p>' if message else ""
+            if self.error and snap:
+                notice += '<p>继续显示最近一次验证通过的版本。</p>'
+            label = "重试加载" if self.error else "更新云端版本"
+            busy = self.loading or self.uploading or self.check.state == "running"
+            blocked = busy or self.pending is not None
+            disabled = " disabled" if blocked else ""
+            mode = "云端阅读" if self.collector else "云端只读"
+            controls = sync_panel(token, query, self.check, cloud=True, enabled=bool(snap) and not blocked) if self.collector else ""
+            upload = {
+                "pending": "待上传 · 正在确认 GitHub 状态。",
+                "saved": "已保存到 GitHub。",
+                "unchanged": "归档内容无变化，本轮未提交。",
+                "failed": "上传失败 · 本轮内容待上传。",
+                "conflict": "上传冲突 · 本轮内容待上传。",
+                "unconfirmed": "尚未确认已保存 · 本轮内容待上传。",
+            }.get(self.upload_status, "")
+            if upload:
+                upload = f'<p role="status">{upload} {escape(self.upload_error)}</p>'
+            retained = ""
+            if self.pending:
+                retry = escape("/upload-retry" + return_target(query)[1:])
+                retained = f'''<p>待上传内容只保存在当前进程，刷新不会替换它。</p>
+                  <form method="post" action="{retry}">
+                    <input type="hidden" name="token" value="{escape(token)}">
+                    <input type="hidden" name="generation" value="{self.upload_generation}">
+                    <button class="quiet" type="submit"{' disabled' if self.uploading else ''}>重试上传</button>
+                  </form>'''
+            panel = f'''<aside class="sync-panel" aria-label="云端阅读状态">
+              <strong>{mode} · GitHub main</strong>{version}{notice}
+              <form method="post" action="{escape(action)}">
+                <input type="hidden" name="token" value="{escape(token)}">
+                <button class="quiet" type="submit"{disabled}>{label}</button>
+              </form>{controls}{upload}{retained}</aside>'''
+            return layout(inner, token, panel, cloud=True, loading=busy, cloud_checks=self.collector is not None,
+                          quit_action="/quit" + return_target(query)[1:])
+
+
+class CloudHandler(ReadingHandler):
+    def do_GET(self):
+        target = urlsplit(self.path)
+        if target.path in ("/reading.css", "/favicon.ico"):
+            super().do_GET()
+            return
+        if not self.valid_host():
+            return
+        if target.path == "/":
+            self.send_content(self.server.state.page(target.query, self.server.token))
+        elif target.path == "/__health":
+            info = {"hearts2line_cloud": IDENTITY, "token": self.server.token,
+                    "checks_enabled": self.server.state.collector is not None, **self.server.state.status()}
+            self.send_content(json.dumps(info), "application/json")
+        else:
+            self.send_content("未找到此页面。", status=404)
+
+    def do_POST(self):
+        if not self.valid_host():
+            return
+        target = urlsplit(self.path)
+        guarded = target.path in ("/sync", "/upload-retry", "/quit/discard")
+        state = self.server.state
+        if (not guarded and target.path not in ("/refresh", "/quit")) or (guarded and state.collector is None):
+            self.reject_post("未找到此页面。", 404)
+            return
+        origins = self.headers.get_all("Origin")
+        if (origins is not None or guarded) and origins != ["http://" + self.server.host]:
+            self.reject_post("请求来源无效。", 403)
+            return
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self.reject_post("请求无效。", 403)
+            return
+        try:
+            fields = self.form_data()
+            generation = None
+            if guarded:
+                raw, = fields.get("generation", ())
+                generation = int(raw)
+        except ValueError:
+            self.send_content("请求无效。", status=403)
+            return
+        if target.path in ("/quit", "/quit/discard"):
+            self.exit_page(target.query, generation)
+            return
+        if target.path == "/refresh":
+            state.start_refresh()
+        elif target.path == "/sync":
+            state.start_check(generation)
+        elif target.path == "/upload-retry":
+            state.start_retry(generation)
+        self.send_content(b"", status=303, location=return_target(target.query))
+
+    def exit_page(self, query, generation):
+        outcome, current = self.server.state.request_exit(generation)
+        if outcome == "closed":
+            self.send_content("<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+                              "<title>Hearts2Line 已退出</title><p>云端阅读服务已退出。</p>")
+            Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        target = return_target(query)
+        stay = f'<p><a href="{escape(target)}">继续阅读</a></p>'
+        if outcome == "confirm":
+            action = escape("/quit/discard" + target[1:])
+            token = escape(self.server.token)
+            content = f'''<h1>还有未上传的内容</h1><p>继续阅读可以保留当前内存快照并重试上传。放弃并退出将释放本次未上传的数据。</p>
+                {stay}<form method="post" action="{action}">
+                  <input type="hidden" name="token" value="{token}">
+                  <input type="hidden" name="generation" value="{current}">
+                  <button class="quiet" type="submit">放弃未上传内容并退出</button>
+                </form>'''
+        elif outcome == "busy":
+            content = f'<h1>操作进行中</h1><p>请等待操作结束后再退出服务。</p>{stay}'
+        else:
+            content = f'<h1>待上传状态已变化</h1><p>请返回查看当前状态，再决定是否退出。</p>{stay}'
+        self.send_content(f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>Hearts2Line · 退出服务</title><link rel="stylesheet" href="/reading.css">
+            <main class="workspace"><section class="reading-column notice">{content}</section></main></html>''',
+            status=200 if outcome == "confirm" else 409)
+
+
+class CloudServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, port, source=None, *, collector=None, writer=None, summary_path=None):
+        self.state = CloudState(source if source is not None else GitHubArchive(), collector, writer, summary_path)
+        self.token = token_urlsafe(24)
+        super().__init__((LOOPBACK, port), CloudHandler)
+
+    @property
+    def host(self):
+        return f"{LOOPBACK}:{self.server_port}"
+
+    def server_close(self):
+        self.state.close()
+        super().server_close()
+
+
+def reopen(port, checks_enabled=None):
+    try:
+        with closing(HTTPConnection(LOOPBACK, port, timeout=2)) as http:
+            http.request("GET", "/__health")
+            response = http.getresponse()
+            state = json.loads(response.read(4096)) if response.status == 200 else {}
+            if state.get("hearts2line_cloud") != IDENTITY or not isinstance(state.get("token"), str):
+                return False
+            if checks_enabled is not None and state.get("checks_enabled") != checks_enabled:
+                return False
+            http.request("POST", "/refresh", urlencode({"token": state["token"]}),
+                         {"Content-Type": "application/x-www-form-urlencoded"})
+            response = http.getresponse()
+            return response.status == 303
+    except (OSError, ValueError, AttributeError, HTTPException):
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hearts2Line 云端阅读与手动检查")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--checks", action="store_true", help="启用手动检查及有变化时的归档提交")
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    default = CHECK_PORT if args.checks else DEFAULT_PORT
+    port = args.port if args.port is not None else int(os.environ.get("HEARTS2LINE_CLOUD_PORT", default))
+    try:
+        if args.checks:
+            source = GitHubArchive()
+            writer = GitHubWriter(REPOSITORY, BRANCH, os.environ.pop(TOKEN_ENV, None), source.open_url)
+            data_dir = Path(os.environ.get("HEARTS2LINE_HOME") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Hearts2Line")
+            server = CloudServer(port, source, collector=collect_online, writer=writer,
+                                 summary_path=data_dir / "cloud.last-check.json")
+        else:
+            server = CloudServer(port)
+    except OSError:
+        if not reopen(port, args.checks):
+            print("云端阅读端口已被其他服务占用。可通过 HEARTS2LINE_CLOUD_PORT 指定其他端口。")
+            return 1
+        if not args.no_browser:
+            webbrowser.open(f"http://{LOOPBACK}:{port}/")
+        return 0
+    with server:
+        address = "http://" + server.host + "/"
+        server.state.start_refresh()
+        mode = "云端阅读" if args.checks else "云端只读"
+        print(f"Hearts2Line {mode}已启动。{address}", flush=True)
+        if not args.no_browser:
+            webbrowser.open(address)
+        try:
+            server.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

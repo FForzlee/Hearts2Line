@@ -1,0 +1,472 @@
+// Chrome acceptance for a fictional database or an already running local reader.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.HEARTS2LINE_PLAYWRIGHT || "playwright");
+const python = process.env.HEARTS2LINE_PYTHON || "python";
+const arguments_ = process.argv.slice(2);
+const fixture = arguments_.length === 0;
+const screenshots = process.env.HEARTS2LINE_SCREENSHOTS;
+const temporary = fixture ? mkdtempSync(join(tmpdir(), "hearts2line-chrome-")) : null;
+const database = fixture ? join(temporary, "timeline.sqlite") : arguments_[0];
+const mediaURL = "https://weverse.io/hearts2hearts/artist/0-100010";
+const external = [];
+let process_;
+let browser;
+
+function pythonOutput(args) {
+  return execFileSync(python, ["-B", ...args], { encoding: "utf8", windowsHide: true });
+}
+
+function queryBaseline() {
+  // Compare the rendered pages to an independent grouping of flat, sorted SQLite rows.
+  const script = [
+    "import sqlite3, sys, json",
+    "from datetime import datetime, time, timedelta, timezone",
+    "from pathlib import Path",
+    "with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True) as db:",
+    "    cutoff = '2026-11-30T16:00:00.000000+00:00'",
+    "    base = '''FROM events JOIN members USING(source, community, member_key)",
+    "              WHERE source='weverse' AND community='hearts2hearts'",
+    "              AND platform_event_id IS NOT NULL AND earliest_utc >= ?'''",
+    "    def groups(where='', values=()):",
+    "        result = {}",
+    "        fields = 'SELECT events.id, kind, platform_event_id, root_post_ref, earliest_utc '",
+    "        for eid, kind, eid_remote, root, instant in db.execute(fields+base+where+' ORDER BY earliest_utc DESC, events.id DESC', (cutoff, *values)):",
+    "            ref = eid_remote if kind == 'post' else root",
+    "            result.setdefault(ref if ref and ref.strip() else eid, []).append((kind != 'post', instant, eid))",
+    "        return [[row[2] for row in sorted(thread)] for thread in result.values()]",
+    "    extra = ' AND member_key=? AND kind=? AND earliest_utc < ? AND (latest_exclusive_utc IS NULL OR latest_exclusive_utc <= ?)'",
+    "    date_end = '2026-12-01T16:00:00.000000+00:00'",
+    "    filtered = groups(extra, ('ian','comment',date_end,date_end))",
+    "    row = db.execute('SELECT member_key, kind, earliest_utc '+base+' ORDER BY events.id LIMIT 1', (cutoff,)).fetchone()",
+    "    utc8 = timezone(timedelta(hours=8))",
+    "    day = datetime.fromisoformat(row[2]).astimezone(utc8).date()",
+    "    start = datetime.combine(day, time.min, utc8).astimezone(timezone.utc).isoformat(timespec='microseconds')",
+    "    end = datetime.combine(day + timedelta(days=1), time.min, utc8).astimezone(timezone.utc).isoformat(timespec='microseconds')",
+    "    day_ids = groups(extra + ' AND earliest_utc >= ?', (row[0],row[1],end,end,start))",
+    "    print(json.dumps(dict(all=groups(), filtered=filtered,",
+    "                          matched=dict(member=row[0], kind=row[1], day=day.isoformat(), ids=day_ids)), ensure_ascii=True))",
+  ].join("\n");
+  return JSON.parse(pythonOutput(["-c", script, database]));
+}
+
+async function checkNotebook(page) {
+  const days = page.locator(".timeline-day");
+  const dayHeads = days.locator(".day-heading");
+  const cards = page.locator(".card");
+  const reply = cards.filter({ hasText: "One page at a time" });
+  const rootOnly = cards.filter({ hasText: "따뜻한 하루 보내요!" });
+  const ian = cards.filter({ hasText: "See you in the next entry." });
+  const quote = reply.locator(".context-quote").first();
+  const root = reply.locator("..").locator(".thread-root");
+
+  assert.deepEqual(await dayHeads.locator("time").evaluateAll(times => times.map(time => time.dateTime)),
+    ["2026-12-05", "2026-12-03", "2026-12-02", "2026-12-01"]);
+  const grouped = days.first().locator(".thread");
+  assert.equal(await grouped.count(), 1);
+  assert.deepEqual(await grouped.locator(".entry").evaluateAll(entries => entries.map(({ dataset }) => [dataset.member, dataset.kind])),
+    [["ian", "post"], ["stella", "comment"], ["ian", "reply"], ["stella", "reply"]]);
+  assert.deepEqual(await grouped.locator(".event-time").allTextContents(), [
+    "2026-12-02 · 09:10", "2026-12-04 · 仅日期", "2026-12-04 · 20:22", "2026-12-05 · 09:14",
+  ]);
+  assert.deepEqual(await grouped.locator("blockquote").allTextContents(), [
+    "手记是在哪里写的？", "Stella 也看到了这片云吗？",
+  ]);
+  assert.equal(await grouped.locator(".thread-root").count(), 0);
+  assert.equal(await page.getByText("今早也给天空留了一页。", { exact: false }).count(), 1);
+  assert.equal(await page.locator(".thread").filter({ hasText: "独立记录样本" }).count(), 2);
+  assert.equal(await page.getByText("本地暂无可核对的原帖标识。", { exact: true }).count(), 2);
+  assert.equal(await days.last().getByText("仅日期", { exact: true }).count(), 1);
+  assert.equal(await days.last().getByText("仅日期", { exact: true }).locator("time").count(), 0);
+  assert.equal(await reply.locator(".event-time time").textContent(), "19:42");
+  assert.equal(await ian.locator(".event-time time").textContent(), "08:16");
+  assert.equal(await cards.filter({ hasText: "窗口外样本" }).count(), 0);
+
+  assert.deepEqual(await reply.evaluate(card => Array.from(card.children, child => child.className || child.tagName)),
+    ["HEADER", "context-quote", "artist-copy"]);
+  assert.equal(await reply.getByRole("heading", { name: "Stella" }).isVisible(), true);
+  assert.equal(await quote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
+  assert.equal(await quote.getByText("仅存部分原文", { exact: true }).isVisible(), true);
+  assert.equal(await quote.locator(".body-copy").textContent(), "어제 책은 어디서 읽었어요?\n是在窗边吗？ 🌿");
+  assert.equal(await reply.locator(".artist-copy .body-copy").textContent(),
+    "맞아요, 창가에 앉아서 읽었어요! 📖\n中文书签也夹进去了。\nOne page at a time ☁️");
+  assert.equal(await quote.locator(".body-copy").evaluate(body => getComputedStyle(body).whiteSpace), "pre-wrap");
+  assert.equal(await root.getByRole("heading", { name: "原帖上文", exact: true }).isVisible(), true);
+  assert.equal(await root.locator(".context-time").textContent(), "2026-11-30 · 00:00");
+  assert.equal(await root.locator(".body-copy").textContent(), "窗边的小手记。\n오늘의 사진을 여기에 남겨요. 🌙");
+  assert.equal(await reply.getByText("어제 책은 어디서 읽었어요?", { exact: false }).count(), 1);
+  assert.equal(await page.getByText("窗边的小手记。", { exact: false }).count(), 1);
+
+  assert.equal(await rootOnly.getByText("本地暂无被回复的原评论。", { exact: true }).isVisible(), true);
+  assert.equal(await rootOnly.getByRole("link", { name: "在 Weverse 查看被回复的原评论" }).getAttribute("href"),
+    "https://weverse.io/hearts2hearts/fanpost/0-200013/comment/0-200014");
+  assert.equal(await rootOnly.locator("blockquote").count(), 0);
+  const onlyEarlier = rootOnly.locator("..").locator(".thread-root");
+  assert.equal(await onlyEarlier.getByText("今天的虚构话题是喜欢的季节。", { exact: true }).isVisible(), true);
+
+  assert.equal(await ian.getByRole("heading", { name: "Ian" }).isVisible(), true);
+  assert.equal(await ian.locator(".context-quote, details").count(), 0);
+  assert.equal(await ian.locator(".artist-copy .body-copy").textContent(),
+    "좋은 아침! ☁️\n今天给自己留了一点时间散步。\nSee you in the next entry.");
+  const textAndMedia = cards.filter({ hasText: "中文 한글" });
+  assert.equal(await textAndMedia.locator(".artist-copy + .official-links .official").textContent(),
+    "在 Weverse 查看照片和视频");
+  const media = page.locator(".media-only .official");
+  assert.deepEqual(await media.allTextContents(), ["在 Weverse 查看 2 张照片", "在 Weverse 查看视频", "在 Weverse 查看原页"]);
+  assert.ok(await media.evaluateAll(links => links.every(link => link.target === "_blank")));
+  assert.equal(await cards.filter({ has: page.locator(".media-only") }).locator(".artist-copy").count(), 0);
+
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 780 });
+    const layout = await page.evaluate(() => ({
+      width: document.documentElement.scrollWidth,
+      clipped: [...document.querySelectorAll(".card")].some(card => card.scrollWidth > card.clientWidth),
+      ian: getComputedStyle(document.querySelector('[data-member="ian"] h3'), "::before").backgroundColor,
+      stella: getComputedStyle(document.querySelector('[data-member="stella"] h3'), "::before").backgroundColor,
+    }));
+    assert.ok(layout.width <= width && !layout.clipped);
+    assert.notEqual(layout.ian, layout.stella);
+  }
+  await page.setViewportSize({ width: 900, height: 710 });
+  const sticky = await page.evaluate(() => {
+    const groups = document.querySelectorAll(".timeline-day");
+    const first = groups[0].querySelector("h2");
+    const next = groups[1].querySelector("h2");
+    const top = element => element.getBoundingClientRect().top;
+    const firstTop = top(groups[0]) + scrollY;
+    const nextTop = top(groups[1]) + scrollY;
+    scrollTo(0, firstTop + 80);
+    const pinned = top(first);
+    scrollTo(0, nextTop - 12);
+    const pushed = { firstBottom: first.getBoundingClientRect().bottom, nextTop: top(next) };
+    scrollTo(0, nextTop + 45);
+    return { pinned, pushed, handedOff: top(next), firstTop: top(first) };
+  });
+  assert.equal(sticky.pinned, 0);
+  assert.ok(sticky.pushed.nextTop > 0 && sticky.pushed.firstBottom <= sticky.pushed.nextTop + 1);
+  assert.equal(sticky.handedOff, 0);
+  assert.ok(sticky.firstTop < 0);
+}
+
+async function checkSearch(page, home) {
+  const input = page.getByRole("searchbox", { name: "搜索正文" });
+  const search = page.getByRole("button", { name: "搜索", exact: true });
+  const clear = page.getByRole("link", { name: "清空搜索" });
+  const hits = page.locator("[data-total]");
+  const original = new URL("?start=2026-12-01&size=3&page=3", home);
+  await page.setViewportSize({ width: 390, height: 540 });
+  await page.goto(original.href);
+  const entry = page.locator(".card").filter({ hasText: "따뜻한 하루 보내요!" });
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  const before = await entry.evaluate(node => ({
+    id: node.dataset.eventId,
+    top: node.getBoundingClientRect().top,
+    scroll: window.scrollY,
+  }));
+  assert.ok(before.scroll > 0);
+  await page.getByRole("button", { name: "搜索正文", exact: true }).click();
+  assert.equal(await input.evaluate(node => node === document.activeElement), true);
+  await input.fill("One page");
+  await search.click();
+  assert.equal(await hits.getAttribute("data-total"), "1");
+  assert.equal(await page.locator(".artist-copy mark").textContent(), "One page");
+  assert.equal(await page.locator(".context-quote mark").count(), 0);
+  assert.equal(await page.locator(".hit-excerpt").count(), 0);
+  assert.equal(new URL(page.url()).searchParams.get("start"), "2026-12-01");
+
+  await input.fill(" ");
+  await input.press("Enter");
+  assert.ok(Number(await hits.getAttribute("data-total")) > 3);
+  const next = page.getByRole("link", { name: "下一页" });
+  assert.equal(new URL(await next.getAttribute("href"), home).searchParams.get("q"), " ");
+  await next.click();
+  assert.equal(await input.inputValue(), " ");
+  assert.equal(new URL(page.url()).searchParams.get("page"), "2");
+  await clear.click();
+  assert.equal(page.url(), original.href);
+  assert.equal(await input.inputValue(), "");
+  await page.waitForFunction(({ id, top, scroll }) => {
+    const entry = document.querySelector(`[data-event-id="${id}"]`);
+    return entry && Math.abs(entry.getBoundingClientRect().top - top) <= 2 && Math.abs(scrollY - scroll) <= 2;
+  }, before, { timeout: 4000 });
+
+  await page.getByRole("button", { name: "搜索正文", exact: true }).click();
+  await input.fill("虚构的未命中词");
+  await input.press("Enter");
+  assert.equal(await hits.getAttribute("data-total"), "0");
+  assert.equal(await page.getByText("当前筛选范围内没有匹配的艺人正文。").isVisible(), true);
+  await input.fill("");
+  await input.press("Enter");
+  assert.equal(page.url(), original.href);
+  await page.waitForFunction(scroll => Math.abs(scrollY - scroll) <= 2, before.scroll, { timeout: 4000 });
+
+  // A search opened directly has no earlier page to resume; clearing retains its filters.
+  const term = "片段찾기 %_ 📖";
+  const direct = new URL(home);
+  direct.search = new URLSearchParams({ q: term, member: "ian", kind: "post" });
+  await page.goto(direct.href);
+  const excerpt = page.locator(".hit-excerpt");
+  const full = page.locator(".search-full");
+  assert.equal(await hits.getAttribute("data-total"), "1");
+  assert.deepEqual(await excerpt.locator("mark").allTextContents(), [term, term]);
+  assert.match(await excerpt.textContent(), /^…[\s\S]+…$/);
+  assert.ok((await excerpt.textContent()).includes(`${term}\n第二次`));
+  assert.equal(await full.getByText("长文开头", { exact: false }).isVisible(), false);
+  await full.locator("summary").press("Enter");
+  assert.ok((await full.locator(".body-copy").textContent()).startsWith("长文开头\n"));
+  assert.ok((await full.locator(".body-copy").textContent()).endsWith("长文结尾"));
+  assert.equal(await page.getByText("仅存部分原文", { exact: true }).count(), 1);
+  await clear.click();
+  assert.equal(new URL(page.url()).searchParams.has("q"), false);
+  assert.equal(await page.locator('[name="member"]').inputValue(), "ian");
+  assert.equal(await page.locator('[name="kind"]').inputValue(), "post");
+
+  const noHit = new URL(home);
+  for (const onlyInContext of ["是在窗边吗", "窗边的小手记"]) {
+    noHit.searchParams.set("q", onlyInContext);
+    await page.goto(noHit.href);
+    assert.equal(await hits.getAttribute("data-total"), "0");
+  }
+}
+
+async function checkGroupedFilters(page, home) {
+  const group = page.locator(".thread").filter({ hasText: "今早也给天空留了一页。" });
+  const members = () => group.locator(".entry").evaluateAll(entries => entries.map(entry => entry.dataset.member));
+  for (const member of ["ian", "stella"]) {
+    await page.goto(new URL(`?member=${member}&size=20`, home).href);
+    assert.deepEqual(await members(), [member, member]);
+    assert.equal(await group.locator(".thread-root").count(), member === "ian" ? 0 : 1);
+    assert.equal(await group.locator("../..").locator(".day-heading time").getAttribute("datetime"),
+      member === "ian" ? "2026-12-04" : "2026-12-05");
+  }
+  const match = new URL(home);
+  match.search = new URLSearchParams({ q: "同一页", kind: "reply", start: "2026-12-05" });
+  await page.goto(match.href);
+  assert.deepEqual(await members(), ["stella"]);
+  assert.equal(await group.locator(".thread-root .body-copy").textContent(), "오늘은 파란 하늘을 봤어요. ☁️\n今早也给天空留了一页。");
+  assert.equal(await group.locator("blockquote").count(), 2);
+  assert.equal(await page.locator(".artist-copy mark").textContent(), "同一页");
+  assert.equal(await page.locator(".context-quote mark").count(), 0);
+  await page.goto(new URL("?end=2026-12-04&size=20", home).href);
+  assert.deepEqual(await members(), ["ian", "stella", "ian"]);
+  assert.equal(await group.locator("../..").locator(".day-heading time").getAttribute("datetime"), "2026-12-04");
+}
+
+async function checkGroupedLayout(page, home) {
+  const check = page.locator(".sync-panel");
+  const details = check.locator("details");
+  const heading = page.getByRole("heading", { name: "动态手记" });
+  async function geometry(wide) {
+    const layout = await page.evaluate(() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+      return { header: rect(".top"), panel: rect(".sync-panel"), reading: rect(".reading-column"),
+        width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth };
+    });
+    assert.ok(layout.scrollWidth <= layout.width);
+    assert.ok(layout.header.bottom <= layout.panel.top);
+    assert.equal(await heading.count(), 1);
+    assert.equal(await page.locator(".top h1").textContent(), "动态手记");
+    assert.equal(await page.locator(".top").getByRole("button", { name: "退出服务" }).isVisible(), true);
+    if (wide) {
+      assert.ok(layout.reading.right < layout.panel.left);
+      assert.ok(layout.panel.width >= 260 && layout.panel.width <= 300);
+    } else {
+      assert.ok(layout.panel.bottom <= layout.reading.top);
+      assert.equal(layout.panel.left, layout.reading.left);
+    }
+    assert.equal(await details.evaluate(node => node.open), wide);
+  }
+
+  await page.setViewportSize({ width: 1320, height: 955 });
+  await page.goto(home);
+  await geometry(true);
+  assert.deepEqual(await check.locator("[data-sync-list] > strong").allTextContents(),
+    ["Ian 帖子", "Ian 评论", "Stella 帖子", "Stella 评论"]);
+  assert.equal(await check.locator('[data-check-outcome="partial"]').textContent(), "部分完成");
+  if (screenshots) await page.screenshot({ path: join(screenshots, "hearts2line-grouped-desktop.png") });
+
+  await page.setViewportSize({ width: 1320, height: 495 });
+  await page.locator(".timeline-day").first().evaluate(day => scrollTo(0, scrollY + day.getBoundingClientRect().top + 90));
+  assert.equal(await page.locator(".day-heading").first().evaluate(node => node.getBoundingClientRect().top), 0);
+  assert.ok(await check.evaluate(node => node.getBoundingClientRect().top > 0 && node.getBoundingClientRect().top < 20));
+  await check.focus();
+  await page.keyboard.press("End");
+  await page.waitForFunction(() => {
+    const panel = document.querySelector(".sync-panel");
+    return panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 2 && panel.scrollTop > 0;
+  }, undefined, { timeout: 4000 });
+
+  await page.setViewportSize({ width: 408, height: 1280 });
+  await page.goto(home);
+  await geometry(false);
+  if (screenshots) await page.screenshot({ path: join(screenshots, "hearts2line-grouped-narrow.png") });
+  await details.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await check.locator("[data-sync-list]").last().isVisible(), true);
+
+  const cdp = await page.context().newCDPSession(page);
+  for (const zoom of [1.5, 2]) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: Math.floor(1320 / zoom), height: Math.floor(960 / zoom), deviceScaleFactor: zoom, mobile: false,
+    });
+    await page.goto(home);
+    await geometry(false);
+  }
+  await cdp.send("Emulation.clearDeviceMetricsOverride");
+  await cdp.detach();
+}
+
+try {
+  let url = arguments_[1];
+  if (fixture) {
+    pythonOutput(["-m", "tests.test_hearts2line_web", "--make-notebook-fixture", database]);
+    process_ = spawn(python, ["-B", "src/hearts2line_web.py", "--database", database, "--port", "0", "--no-browser"],
+      { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+    const lineReader = createInterface({ input: process_.stdout });
+    try {
+      const [line] = await once(lineReader, "line", { signal: AbortSignal.timeout(12000) });
+      url = line.match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0];
+    } finally {
+      lineReader.close();
+    }
+  }
+  const origin = new URL(url).origin;
+  assert.equal(new URL(origin).hostname, "127.0.0.1");
+  const baseline = queryBaseline();
+
+  browser = await chromium.launch({ channel: "chrome", headless: true, args: ["--no-proxy-server"] });
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  let syncPosts = 0;
+  await context.route("**/*", (route) => {
+    const requested = new URL(route.request().url());
+    if (requested.origin !== origin) {
+      external.push(requested.href);
+      return route.abort("blockedbyclient");
+    }
+    if (fixture && requested.pathname === "/sync" && route.request().method() === "POST") {
+      syncPosts++;
+      return route.abort("blockedbyclient");
+    }
+    return route.continue();
+  });
+  const page = await context.newPage();
+  const groupsOnPage = () => page.locator(".thread").evaluateAll(nodes => nodes.map(node =>
+    [...node.querySelectorAll("[data-event-id]")].map(entry => Number(entry.dataset.eventId))));
+  const count = async () => Number(await page.locator("[data-total]").getAttribute("data-total"));
+  const openFilters = async () => {
+    const details = page.locator(".more-filters");
+    assert.equal(await details.evaluate(node => node.open), false);
+    await details.locator("summary").click();
+  };
+  const apply = async () => {
+    await Promise.all([page.waitForURL(candidate => candidate.search !== ""), page.getByRole("button", { name: "应用筛选" }).click()]);
+  };
+  const compare = async (expected, limit = 10) => {
+    assert.equal(await count(), expected.flat().length);
+    assert.deepEqual(await groupsOnPage(), expected.slice(0, limit));
+  };
+
+  await page.goto(url);
+  await compare(baseline.all);
+  await page.reload();
+  await compare(baseline.all);
+  await openFilters();
+  await page.locator('[name="size"]').selectOption("3");
+  await apply();
+  await compare(baseline.all, 3);
+  assert.ok(baseline.all.length > 3, "需要足够的记录验证真实翻页");
+  for (let offset = 3; offset < baseline.all.length; offset += 3) {
+    await page.getByRole("link", { name: "下一页" }).click();
+    assert.deepEqual(await groupsOnPage(), baseline.all.slice(offset, offset + 3));
+  }
+  assert.equal(await page.getByRole("link", { name: "下一页" }).count(), 0);
+  await page.getByRole("link", { name: "上一页" }).click();
+  await page.goto(new URL("?size=3", url).href);
+  await compare(baseline.all, 3);
+
+  await page.goto(url);
+  await openFilters();
+  await page.locator('[name="member"]').selectOption("ian");
+  await page.locator('[name="kind"]').selectOption("comment");
+  await page.locator('[name="start"]').fill("2026-12-01");
+  await page.locator('[name="end"]').fill("2026-12-01");
+  await apply();
+  await compare(baseline.filtered);
+  if (fixture) {
+    assert.equal(await page.getByText("已存虚构原帖", { exact: true }).isVisible(), true);
+    assert.equal(await page.getByRole("link", { name: "在 Weverse 查看原帖" }).isVisible(), true);
+    assert.equal(await page.locator(".card details").count(), 0);
+  }
+
+  await page.goto(url);
+  if (fixture) {
+    assert.deepEqual(await page.locator("script").evaluateAll(nodes => nodes.map(node => node.getAttribute("src"))), ["/reading.js"]);
+    assert.equal(await page.locator("img, video").count(), 0);
+    await page.goto(new URL("?size=20", url).href);
+    const missing = page.locator(".card").filter({ hasText: "本地暂无正文" });
+    assert.equal(await missing.getByText("本地暂无被回复的原评论。").isVisible(), true);
+    await checkNotebook(page);
+    await checkGroupedFilters(page, url);
+    await checkGroupedLayout(page, url);
+    await checkSearch(page, url);
+    await page.goto(url);
+    await openFilters();
+    await page.locator('[name="member"]').selectOption("stella");
+    await page.locator('[name="kind"]').selectOption("comment");
+    await page.locator('[name="end"]').fill("2026-12-01");
+    await apply();
+    assert.equal(await count(), 0);
+    assert.equal(await page.getByText("没有符合筛选条件的动态。").isVisible(), true);
+  } else {
+    await openFilters();
+    await page.locator('[name="member"]').selectOption(baseline.matched.member);
+    await page.locator('[name="kind"]').selectOption(baseline.matched.kind);
+    await page.locator('[name="start"]').fill(baseline.matched.day);
+    await page.locator('[name="end"]').fill(baseline.matched.day);
+    await apply();
+    await compare(baseline.matched.ids);
+    assert.ok(baseline.matched.ids.length > 0);
+  }
+
+  const browsingExternal = external.length;
+  assert.equal(browsingExternal, 0);
+  assert.equal(syncPosts, 0);
+  if (fixture) {
+    await page.goto(new URL("?size=20", url).href);
+    const media = page.getByRole("link", { name: "在 Weverse 查看照片和视频" });
+    assert.equal(await media.getAttribute("href"), mediaURL);
+    assert.equal(await media.getAttribute("target"), "_blank");
+    assert.equal(await media.getAttribute("rel"), "noopener noreferrer");
+  }
+  if (fixture || arguments_[2] === "--exit") {
+    const [exit] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === "/quit"),
+      page.getByRole("button", { name: "退出服务" }).click(),
+    ]);
+    assert.equal(exit.status(), 200, "退出表单响应");
+    await page.getByText("本地服务已退出。你可以关闭这个标签页。").waitFor({ state: "visible" });
+    if (process_ && process_.exitCode === null) await once(process_, "exit");
+  }
+  console.log(JSON.stringify({
+    fixture, activities: baseline.all.flat().length, groups: baseline.all.length, pageOne: Math.min(3, baseline.all.length),
+    pageTwo: baseline.all.slice(3, 6).length, filtered: baseline.filtered.length,
+    searchAndReadingPosition: fixture, matchedFilter: fixture ? null : baseline.matched.ids.length,
+    browsingExternal, syncPosts, groupLayoutAndZoom: fixture,
+  }));
+} finally {
+  await browser?.close();
+  if (process_ && process_.exitCode === null) {
+    process_.kill();
+    await once(process_, "exit");
+  }
+  if (temporary) rmSync(temporary, { recursive: true, force: true });
+}
+

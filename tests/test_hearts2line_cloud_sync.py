@@ -1,0 +1,468 @@
+"""Stage 3 acceptance. No real collection, GitHub reads, or GitHub writes."""
+
+from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from copy import deepcopy
+from datetime import datetime, timezone
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.error import URLError
+
+from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, memory_shards
+from hearts2line_cloud import BRANCH, COMMIT_URL, REPOSITORY, CloudServer, GitHubArchive, reopen
+from hearts2line_cloud_sync import TOKEN_ENV, GitHubWriter, collect_online
+from hearts2line_data import Body, Event as Activity, Page, Store
+from hearts2line_sync import MEMBERS, account_scope, save
+from hearts2line_web_sync import LISTS, read_summary, write_summary, CheckSummary
+from tests import test_hearts2line_cloud as reading_tests
+from tests.test_hearts2line_cloud import FIRST, SECOND, request
+
+PARENT_URL = "https://weverse.io/hearts2hearts/fanpost/0-80000/comment/0-80001"
+REPLY_BODY = "虚构的已确认回复"
+PARENT_BODY = "虚构的补齐父评论正文"
+FAKE_KEY = "fixture-credential-not-for-browser"
+RACE = "3" * 40
+
+
+def record(member, kind, *, parent=None):
+    values = {"member": member, "kind": kind, "author_id": MEMBERS[member][1],
+              "body": f"虚构 {member} 新帖子", "day": "2026-12-06", "offset_minutes": 480}
+    if kind == "comment":
+        values.update(url=PARENT_URL, independent_reply_id="0-80002", body=REPLY_BODY)
+        if parent:
+            values["parent_text"] = parent
+    else:
+        values["url"] = "https://weverse.io/hearts2hearts/artist/0-" + ("80003" if member == "ian" else "80004")
+    return values
+
+
+def round_report(records=(), pause_at=None):
+    keys = {(r["member"], r["kind"]) for r in records}
+    rows = []
+    for index, (member, kind) in enumerate(LISTS):
+        found = (member, kind) in keys
+        row = dict(member=member, kind=kind, inserted=0, updated=0, duplicate=int(found), skipped=0, errors=0,
+                   result="duplicate" if found else "empty_list")
+        if pause_at is not None and index >= pause_at:
+            row.update(result="login_required" if index == pause_at else "not_checked", errors=int(index == pause_at))
+            if index == pause_at:
+                row["login_evidence"] = "http_401"
+        rows.append(row)
+    return {"rows": rows, "records": list(records)}
+
+
+class MockRemote:
+    def __init__(self, files):
+        self.version = FIRST
+        self.versions = {FIRST: files}
+        self.reads = []
+        self.attempts = []
+        self.commits = []
+        self.failure = False
+        self.race = False
+        self.hold = None
+        self.offline = False
+        self.lost_receipt = False
+
+    def advance(self):
+        self.versions[RACE] = self.versions[self.version]
+        self.version = RACE
+
+    def open(self, req, *, timeout):
+        if req.full_url == "https://api.github.com/graphql":
+            assert req.headers["Authorization"] == "Bearer " + FAKE_KEY
+            call = json.loads(req.data)["variables"]["input"]
+            self.attempts.append(call)
+            if self.hold is not None:
+                entered, resume = self.hold
+                entered.set()
+                assert resume.wait(5)
+            if self.race:
+                self.advance()
+            if call["expectedHeadOid"] != self.version:
+                return BytesIO(b'{"errors":[{"type":"STALE_DATA"}]}')
+            if self.failure:
+                return BytesIO(b'{"errors":[{"type":"FORBIDDEN"}]}')
+            assert call["branch"] == {"repositoryNameWithOwner": REPOSITORY, "branchName": BRANCH}
+            changes = call["fileChanges"]
+            result = self.versions[self.version].copy()
+            for item in changes["deletions"]:
+                del result[item["path"].removeprefix("archive/")]
+            for item in changes["additions"]:
+                result[item["path"].removeprefix("archive/")] = b64decode(item["contents"], validate=True)
+            self.version = SECOND if not self.commits else "4" * 40
+            self.versions[self.version] = result
+            self.commits.append(call)
+            if self.lost_receipt:
+                raise ConnectionResetError("fixture lost the response after committing")
+            return BytesIO(json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": self.version}}}}).encode())
+        assert "Authorization" not in req.headers
+        self.reads.append(req.full_url)
+        if self.offline:
+            raise URLError("fictional network outage")
+        if req.full_url == COMMIT_URL:
+            return BytesIO(json.dumps({"sha": self.version}).encode())
+        prefix = f"https://raw.githubusercontent.com/{REPOSITORY}/"
+        assert req.full_url.startswith(prefix)
+        sha, archive, name = req.full_url.removeprefix(prefix).split("/")
+        assert archive == "archive"
+        return BytesIO(self.versions[sha][name])
+
+
+class CloudSyncTests(TestCase):
+    serve = reading_tests.CloudTests.serve
+    state = reading_tests.CloudTests.state
+    refresh = reading_tests.CloudTests.refresh
+
+    def setUp(self):
+        folder = TemporaryDirectory(prefix="hearts2line-cloud-sync-test-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.summary = self.folder / "cloud.last-check.json"
+        with closing(Store(":memory:", HOSTS)) as store:
+            save(store, record("ian", "comment"), cloud=True)
+            save(store, {"member": "ian", "kind": "reply", "review_key": "pending-fixture", "url": PARENT_URL})
+            entries, files = memory_shards(store)
+            files[MANIFEST] = encode({**FORMAT, "shards": [entries[n] for n in sorted(entries)]})
+        self.remote = MockRemote(files)
+        self.source = GitHubArchive(self.remote.open)
+        self.report = round_report()
+        self.rounds = 0
+        self.before_return = None
+        self.cloud = CloudServer(0, self.source, collector=self.collect,
+                                 writer=GitHubWriter(REPOSITORY, BRANCH, FAKE_KEY, self.remote.open),
+                                 summary_path=self.summary)
+        self.port = self.cloud.server_port
+        self.serve(self.cloud)
+
+    def collect(self):
+        self.rounds += 1
+        if self.before_return:
+            self.before_return()
+        return deepcopy(self.report)
+
+    def post(self, generation=None, *, token=None, origin=None):
+        if generation is None:
+            generation = self.cloud.state.check.generation
+        form = dict(token=self.cloud.token if token is None else token, generation=generation)
+        return request(self.port, "/sync", form=form, origin=origin or "http://" + self.cloud.host)[0]
+
+    def retry(self, generation=None):
+        if generation is None:
+            generation = self.cloud.state.upload_generation
+        return request(self.port, "/upload-retry", form={"token": self.cloud.token, "generation": generation},
+                       origin="http://" + self.cloud.host)[0]
+
+    def start_post_check(self):
+        self.refresh()
+        self.report = round_report((record("ian", "post"),))
+        self.assertEqual(self.post(), 303)
+        return self.done()
+
+    def assert_pinned_retry_reads(self, start, sha):
+        self.assertEqual(self.remote.reads[start], COMMIT_URL)
+        prefix = f"https://raw.githubusercontent.com/{REPOSITORY}/{sha}/archive/"
+        self.assertCountEqual(self.remote.reads[start + 1:], [prefix + name for name in self.remote.versions[sha]])
+
+    def done(self):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            state = self.cloud.state.status()
+            if not state["checking"] and not state["uploading"]:
+                return state
+            sleep(.01)
+        self.fail("Check or upload did not finish")
+
+    def test_only_explicit_checks_and_request_guards(self):
+        self.assertIn('type="submit" disabled>检查新动态', request(self.port)[2])
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.rounds, 0)
+        self.refresh()
+        for path in ("/", "/?member=ian", "/?kind=reply", "/?size=3&page=2"):
+            self.assertEqual(request(self.port, path)[0], 200)
+        self.refresh()
+        self.assertEqual(self.post(origin="https://invalid.test"), 403)
+        self.assertEqual(self.post(token="wrong"), 403)
+        self.assertEqual(request(self.port, "/sync", form={"token": self.cloud.token, "generation": 0})[0], 403)
+        self.assertEqual((self.rounds, len(self.remote.attempts)), (0, 0))
+
+    def test_double_check_saves_multiple_lists_in_one_commit_and_restores(self):
+        self.report = round_report((record("ian", "post"), record("ian", "comment", parent=PARENT_BODY),
+                                    record("stella", "post")))
+        self.refresh()
+        entered, resume = Event(), Event()
+        self.remote.hold = entered, resume
+        self.addCleanup(resume.set)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(self.post, 0) for _ in range(2)]
+            self.assertEqual([r.result() for r in requests], [303, 303])
+        self.assertTrue(entered.wait(5))
+        page = request(self.port)[2]
+        self.assertIn("检查结束", page)
+        self.assertIn("待上传", page)
+        self.assertNotIn("已保存到 GitHub", page)
+        self.assertIn("虚构 stella 新帖子", page)
+        resume.set()
+        self.assertEqual(self.done()["upload_status"], "saved")
+        self.assertIn("已保存到 GitHub", request(self.port)[2])
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
+        paths = {a["path"] for a in self.remote.commits[0]["fileChanges"]["additions"]}
+        self.assertEqual(paths, {"archive/manifest.json", "archive/metadata.jsonl", "archive/2026-12.jsonl"})
+        with closing(self.source.load(self.remote.version).store) as restored:
+            rows = restored.db.execute("SELECT kind, platform_event_id, id FROM events").fetchall()
+            self.assertEqual({r["platform_event_id"] for r in rows}, {None, "0-80002", "0-80003", "0-80004"})
+            for row in rows:
+                if row["kind"] == "reply":
+                    self.assertEqual(restored.context_for(row["id"])["parent"]["body_text"], PARENT_BODY)
+            self.assertEqual(restored.db.execute("SELECT count(*) FROM event_observations").fetchone()[0], 1)
+            self.assertEqual(restored.db.execute("SELECT count(*) FROM sync_state").fetchone()[0], 0)
+        self.assertEqual(read_summary(self.summary).rows[1][1], 1)
+        self.assertNotIn(PARENT_BODY, self.summary.read_text(encoding="utf-8"))
+        self.assertNotIn(FAKE_KEY, request(self.port)[2])
+
+    def test_parent_only_then_replay_changes_only_check_summary(self):
+        with closing(self.source.load(FIRST).store) as fixture:
+            fixture.db.execute("PRAGMA query_only = OFF")
+            parent = Activity("comment", "0-80001", body=Body("truncated", "虚构片段"),
+                              root_post_ref="0-80000", official_url=PARENT_URL)
+            fixture.import_page(account_scope("ian"), Page((parent,)))
+            entries, files = memory_shards(fixture)
+            files[MANIFEST] = encode({**FORMAT, "shards": [entries[n] for n in sorted(entries)]})
+            self.remote.versions[FIRST] = files
+        self.refresh()
+        self.report = round_report((record("ian", "comment", parent=PARENT_BODY),))
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.done()["version"], SECOND)
+        paths = {a["path"] for a in self.remote.commits[0]["fileChanges"]["additions"]}
+        self.assertEqual(paths, {"archive/manifest.json", "archive/metadata.jsonl"})
+        self.assertEqual(read_summary(self.summary).rows[1][:3], (0, 1, 0))
+        self.assertIn(PARENT_BODY, request(self.port, "/?kind=reply")[2])
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.done()["version"], SECOND)
+        self.assertEqual(read_summary(self.summary).rows[1][:3], (0, 0, 1))
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (2, 1, 1))
+
+    def test_login_expiry_preserves_completed_and_unchecked_lists(self):
+        self.refresh()
+        self.report = round_report((record("ian", "post"),), pause_at=1)
+        self.assertEqual(self.post(), 303)
+        self.done()
+        summary = read_summary(self.summary)
+        self.assertEqual(summary.state, "paused")
+        self.assertEqual(summary.rows[0][0], 1)
+        self.assertIn("登录已过期", summary.rows[1][-1])
+        self.assertTrue(all(row[-1] == "本轮未检查" for row in summary.rows[2:]))
+        self.assertIn("已完成 1 / 4 个列表", request(self.port)[2])
+        self.assertEqual((self.rounds, len(self.remote.commits)), (1, 1))
+
+    def test_upload_failure_and_refresh_keep_pending_content(self):
+        self.refresh()
+        self.report = round_report((record("ian", "post"),))
+        self.remote.failure = True
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.done()["upload_status"], "failed")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 0))
+        self.assert_pending_refresh_blocked("上传失败")
+
+    def test_advanced_remote_and_api_race_keep_pending_without_commit(self):
+        self.refresh()
+        self.report = round_report((record("ian", "post"),))
+        self.before_return = self.remote.advance
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.done()["upload_status"], "conflict")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 0, 0))
+        self.assert_pending_refresh_blocked("上传冲突")
+
+    def test_branch_race_during_commit_uses_expected_head(self):
+        self.refresh()
+        self.report = round_report((record("ian", "post"),))
+        self.remote.race = True
+        self.assertEqual(self.post(), 303)
+        self.assertEqual(self.done()["upload_status"], "conflict")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 0))
+        self.assertEqual(self.remote.attempts[0]["expectedHeadOid"], FIRST)
+        self.assert_pending_refresh_blocked("上传冲突")
+
+    def assert_pending_refresh_blocked(self, outcome):
+        before = len(self.remote.reads)
+        self.assertTrue(reopen(self.port, True))
+        self.assertEqual(request(self.port, "/refresh", form={"token": self.cloud.token})[0], 303)
+        self.assertEqual(before, len(self.remote.reads))
+        page = request(self.port)[2]
+        self.assertIn(outcome, page)
+        self.assertIn("基准版本", page)
+        self.assertIn(FIRST, page)
+        self.assertIn("虚构 ian 新帖子", page)
+        self.assertNotIn("已保存到 GitHub", page)
+
+    def test_worker_pipe_has_no_database_or_github_credential(self):
+        from types import SimpleNamespace
+        with patch.dict(os.environ, {TOKEN_ENV: FAKE_KEY}), patch("hearts2line_cloud_sync.subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=2, stdout=json.dumps(round_report(pause_at=0)))
+            self.assertEqual(collect_online()["rows"][0]["result"], "login_required")
+            args, options = run.call_args
+            self.assertEqual(args[0][-2:], ["sync", "--cloud"])
+            self.assertNotIn("--database", args[0])
+            self.assertNotIn(TOKEN_ENV, options["env"])
+
+    def test_cloud_summary_is_separate_and_available_on_reopen(self):
+        legacy = self.folder / "timeline.sqlite.last-check.json"
+        write_summary(legacy, CheckSummary("failed", datetime.now(timezone.utc), ()))
+        before = sha256(legacy.read_bytes()).hexdigest()
+        self.refresh()
+        self.assertEqual(self.post(), 303)
+        self.done()
+        with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
+            self.assertIsNotNone(fresh.state.check.latest)
+            self.assertEqual(fresh.state.check.latest.state, "complete")
+        self.assertEqual(sha256(legacy.read_bytes()).hexdigest(), before)
+        self.assertEqual((self.rounds, len(self.remote.commits)), (1, 0))
+        self.assertEqual({p.name for p in self.folder.iterdir()}, {legacy.name, self.summary.name})
+
+    def test_offline_retry_waits_for_confirmation_then_can_save(self):
+        self.before_return = lambda: setattr(self.remote, "offline", True)
+        state = self.start_post_check()
+        self.assertEqual(state["upload_status"], "unconfirmed")
+        self.assert_pending_refresh_blocked("连接 GitHub 失败")
+        self.assertEqual(self.retry(), 303)
+        self.assertTrue(self.done()["pending"])
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 0, 0))
+        self.remote.offline = False
+        start = len(self.remote.reads)
+        self.assertEqual(self.retry(), 303)
+        self.assertEqual(self.done()["version"], SECOND)
+        self.assert_pinned_retry_reads(start, FIRST)
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
+
+    def test_permission_denial_and_stale_retry_form_preserve_pending(self):
+        self.remote.failure = True
+        self.assertEqual(self.start_post_check()["upload_status"], "failed")
+        self.assert_pending_refresh_blocked("写入权限不足")
+        generation = self.cloud.state.upload_generation
+        self.assertEqual(self.retry(generation), 303)
+        self.assertEqual(self.done()["upload_status"], "failed")
+        self.assertEqual(self.retry(generation), 303)
+        self.assertTrue(self.done()["pending"])
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 2, 0))
+        self.remote.failure = False
+        self.assertEqual(self.retry(), 303)
+        self.assertFalse(self.done()["pending"])
+        self.assertTrue(all(payload == self.remote.attempts[0] for payload in self.remote.attempts))
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 3, 1))
+
+    def test_lost_receipt_is_confirmed_by_validating_every_shard_without_write(self):
+        self.remote.lost_receipt = True
+        state = self.start_post_check()
+        self.assertEqual((state["version"], state["upload_status"], self.remote.version), (FIRST, "unconfirmed", SECOND))
+        self.assert_pending_refresh_blocked("未收到 GitHub 写入回执")
+        start = len(self.remote.reads)
+        self.assertEqual(self.retry(), 303)
+        state = self.done()
+        self.assert_pinned_retry_reads(start, SECOND)
+        self.assertEqual((state["version"], state["upload_status"], state["pending"]), (SECOND, "saved", False))
+        self.assertEqual(state["manifest_sha256"], sha256(self.remote.versions[SECOND][MANIFEST]).hexdigest())
+        self.assertIn("已保存到 GitHub", request(self.port)[2])
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
+
+    def test_matching_manifest_with_corrupted_unchanged_shard_is_not_acknowledged(self):
+        self.remote.lost_receipt = True
+        self.start_post_check()
+        files = self.remote.versions[SECOND]
+        original = files["undated.jsonl"]
+        files["undated.jsonl"] = b"X" + original[1:]
+        self.assertEqual(self.retry(), 303)
+        state = self.done()
+        self.assertEqual((state["version"], state["upload_status"], state["pending"]), (FIRST, "unconfirmed", True))
+        self.assert_pending_refresh_blocked("远端归档校验失败")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
+        files["undated.jsonl"] = original
+        self.assertEqual(self.retry(), 303)
+        self.assertEqual(self.done()["upload_status"], "saved")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
+
+    def test_retry_against_advanced_distinct_archive_preserves_both_versions(self):
+        self.remote.failure = True
+        self.start_post_check()
+        with closing(self.source.load(FIRST).store) as remote_store:
+            remote_store.db.execute("PRAGMA query_only = OFF")
+            save(remote_store, record("stella", "post"), cloud=True)
+            entries, files = memory_shards(remote_store)
+            files[MANIFEST] = encode({**FORMAT, "shards": [entries[n] for n in sorted(entries)]})
+        self.remote.versions[RACE] = files.copy()
+        self.remote.version = RACE
+        self.remote.failure = False
+        start = len(self.remote.reads)
+        self.assertEqual(self.retry(), 303)
+        self.assertEqual(self.done()["upload_status"], "conflict")
+        self.assert_pinned_retry_reads(start, RACE)
+        self.assert_pending_refresh_blocked("远端分支已前进")
+        self.assertNotIn("虚构 stella 新帖子", request(self.port)[2])
+        self.assertEqual(self.remote.version, RACE)
+        self.assertEqual(self.remote.versions[RACE], files)
+        with closing(self.source.load(RACE).store) as remote_store:
+            self.assertIsNotNone(remote_store.db.execute(
+                "SELECT 1 FROM events WHERE platform_event_id='0-80004'").fetchone())
+            self.assertIsNone(remote_store.db.execute(
+                "SELECT 1 FROM events WHERE platform_event_id='0-80003'").fetchone())
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 0))
+
+    def test_concurrent_retry_stays_readable_and_blocks_exit_while_uploading(self):
+        self.remote.failure = True
+        self.start_post_check()
+        self.remote.failure = False
+        entered, resume = Event(), Event()
+        self.addCleanup(resume.set)
+        self.remote.hold = entered, resume
+        generation = self.cloud.state.upload_generation
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(self.retry, generation) for _ in range(2)]
+            self.assertEqual([r.result() for r in results], [303, 303])
+        self.assertTrue(entered.wait(5))
+        self.assertIn("虚构 ian 新帖子", request(self.port)[2])
+        self.assertIn('type="submit" disabled>重试上传', request(self.port)[2])
+        self.assertEqual(request(self.port, "/quit", form={"token": self.cloud.token})[0], 409)
+        resume.set()
+        self.assertEqual(self.done()["upload_status"], "saved")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 2, 1))
+
+    def test_quit_cancel_retry_and_explicit_discard(self):
+        self.remote.failure = True
+        self.start_post_check()
+        store = self.cloud.state.snapshot.store
+        token = self.cloud.token
+        origin = "http://" + self.cloud.host
+        self.assert_pending_refresh_blocked("上传失败")
+        status, headers, body = request(self.port, "/quit?member=ian", form={"token": token}, origin=origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn('href="/?member=ian">继续阅读', body)
+        self.assertIn("放弃未上传内容并退出", body)
+        stale = self.cloud.state.upload_generation
+        _, _, read_page = request(self.port, "/?member=ian")
+        self.assertIn("虚构 ian 新帖子", read_page)
+        self.assertIn("重试上传", read_page)
+        self.assertEqual(self.retry(), 303)
+        self.assertTrue(self.done()["pending"])
+        self.assertEqual(request(self.port, "/quit/discard", form={"token": token, "generation": stale}, origin=origin)[0], 409)
+        generation = self.cloud.state.upload_generation
+        self.assertEqual(request(self.port, "/quit/discard", form={"token": token, "generation": generation})[0], 403)
+        self.assertEqual(request(self.port, "/quit", form={"token": token}, origin=origin)[0], 200)
+        status, _, body = request(self.port, "/quit/discard", form={"token": token, "generation": generation}, origin=origin)
+        self.assertEqual(status, 200)
+        self.assertIn("云端阅读服务已退出", body)
+        self.assertIsNone(self.cloud.state.snapshot)
+        self.assertIsNone(self.cloud.state.pending)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            store.db.execute("SELECT 1")
+        self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 2, 0))
+        self.assertEqual({p.name for p in self.folder.iterdir()}, {self.summary.name})
