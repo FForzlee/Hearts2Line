@@ -7,13 +7,12 @@ Hearts2Line 是一个运行在 Windows 本机的私人 Weverse 动态阅读器�
 | 文件 | 什么时候用 |
 | --- | --- |
 | `Hearts2Line.cmd` | **平时双击这个。** 从 GitHub 加载动态到网页，手动点「检查新动态」后才访问 Weverse。 |
-| `Hearts2Line 本地.cmd` | 断网或想看旧库时，在浏览器里打开本机保存的历史记录。 |
 | `账号登录.cmd` | 首次登录或登录过期时，打开项目专用 Chrome。登录成功后回命令窗口按 Enter 保存会话。 |
 | `src/hearts2line_python.cmd` | 内部辅助脚本，为其他入口查找和检查 Python 环境，平时无需单独运行。 |
 
 ## 日常使用
 
-1. 日常双击 [Hearts2Line.cmd](./Hearts2Line.cmd)。浏览器会打开「云端阅读」，从 GitHub 加载归档到内存，显示当前提交。冷启动断网时，页面显示原因和「重试加载」。想离线查看保留的旧库，请双击 [Hearts2Line 本地.cmd](./Hearts2Line%20本地.cmd)。
+1. 日常双击 [Hearts2Line.cmd](./Hearts2Line.cmd)。浏览器会打开「云端阅读」，从 GitHub 加载归档到内存，显示当前提交。冷启动断网时，页面显示原因和「重试加载」。
 2. 「更新云端版本」只从 GitHub 载入已保存的归档。打开、重载、搜索、筛选和翻页均不会触发 Weverse 检查。只有点「检查新动态」才检查 Ian 和 Stella 各自的帖子、评论列表，每路最多收录一条合格动态。归档内容发生变化才尝试写回 GitHub。写回凭据由服务端在启动时从 `HEARTS2LINE_GITHUB_TOKEN` 读取，读取公开归档不需要这个凭据。
 3. 在线检查需要登录时，双击 `账号登录.cmd`，在项目专用 Chrome 窗口中登录。看到成员动态后，回到命令窗口按 **Enter** 保存会话并关闭。检查遇登录过期会暂停并保留各路结果。
 4. 上传失败时，保留服务并点「重试上传」。它会先核对远端，再决定是否提交，期间可以继续阅读。任务结束且没有待上传状态时即可点「退出服务」。有待上传内容时，选择「继续阅读」可保留它，选择放弃并退出会释放它。单独关标签页会让服务继续运行。
@@ -28,9 +27,9 @@ Hearts2Line 是一个运行在 Windows 本机的私人 Weverse 动态阅读器�
 
 ## 数据与备份
 
-日常入口从 `FForzlee/Hearts2Line` 的 `main:archive/` 校验并加载到内存，按事件身份去重。已有本地库仍在 `%LOCALAPPDATA%\Hearts2Line\timeline.sqlite`，离线备用入口读取该库。云端检查摘要另存为 `cloud.last-check.json`。
+日常入口从 `FForzlee/Hearts2Line` 的 `main:archive/` 校验并加载到内存，按事件身份去重。历史动态保存在 GitHub；退出服务后释放内存。云端检查摘要另存为 `cloud.last-check.json`。
 
-[底层归档工具](./src/hearts2line_archive.py)可把旧库的正文、上下文及官方链接导出为按月拆分的 JSONL 文件，校验后恢复到另一份数据库。 [日常使用说明](./docs/Hearts2Line-阶段5-本地整体验收与使用说明.md)
+[底层归档工具](./src/hearts2line_archive.py)可把指定 SQLite 数据库的正文、上下文及官方链接导出为按月拆分的 JSONL 文件，校验后恢复到另一份数据库。 [日常使用说明](./docs/Hearts2Line-阶段5-本地整体验收与使用说明.md)
 
 ## 当前覆盖范围
 
