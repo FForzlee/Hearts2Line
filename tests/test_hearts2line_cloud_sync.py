@@ -203,6 +203,23 @@ class CloudSyncTests(TestCase):
         self.post()
         self.assertEqual(self.done()["upload_status"], "unchanged")
 
+    def test_list_diagnostics_render_and_survive_reopen(self):
+        self.refresh()
+        self.report = round_report()
+        self.report["batches"] = []
+        for i, row in enumerate(self.report["rows"]):
+            row["skipped"] = i
+            self.report["batches"].append(dict(member=row["member"], kind=row["kind"], count=0,
+                reason="incomplete", head=None, stop="tail_unverified", skips={"unidentified_reply": i} if i else {}))
+        self.post()
+        self.done()
+        page = request(self.port)[2]
+        for i in range(1, 4):
+            self.assertIn(f"无法识别回复 {i}。停止原因：列表未增长，末尾未经确认", page)
+        with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
+            self.assertEqual(len(fresh.state.check.latest.diagnostics), 4)
+            self.assertIn("跳过明细：无。", fresh.state.check.latest.diagnostics[0])
+
     def test_incremental_partial_upload_retry_and_reopen(self):
         self.refresh()
         posts = [dict(record("ian", "post"), url=f"https://weverse.io/hearts2hearts/artist/1-{90+i}")

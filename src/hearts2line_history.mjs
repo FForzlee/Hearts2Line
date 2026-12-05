@@ -185,9 +185,9 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             if (result.passwordDialog || result.issue === "post_password" || after === "post_password") {
                 // A same-tab dialog can leave the URL unchanged and block the next card.
                 ready = false;
-                if (!result.record?.password_post) return { skipped: "post_password" };
+                if (!result.record?.password_post) return { skipped: "post_password", batchEnd: index + 1 === current.length };
             }
-            return { ...result, pinned, ambiguous: incremental && hints.indexOf(hints[index]) !== hints.lastIndexOf(hints[index]) };
+            return { ...result, pinned, batchEnd: index + 1 === current.length, ambiguous: incremental && hints.indexOf(hints[index]) !== hints.lastIndexOf(hints[index]) };
         },
     };
 }

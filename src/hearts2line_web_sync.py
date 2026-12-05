@@ -101,6 +101,7 @@ class CheckSummary:
     state: str
     ended_at: datetime
     rows: tuple
+    diagnostics: tuple = ()
 
 
 def validated_rows(rows):
@@ -125,21 +126,25 @@ def read_summary(path):
         if len(raw) > 8192:
             return None
         entry = json.loads(raw)
-        if (not isinstance(entry, dict) or set(entry) != {"version", "ended_at", "state", "rows"}
+        if (not isinstance(entry, dict) or set(entry) - {"version", "ended_at", "state", "rows", "diagnostics"} or not {"version", "ended_at", "state", "rows"} <= set(entry)
                 or type(entry["version"]) is not int or entry["version"] != 1
                 or not isinstance(entry["state"], str) or entry["state"] not in FINISHED_STATES):
             return None
         ended_at = datetime.fromisoformat(entry["ended_at"])
         if ended_at.utcoffset() != timedelta(0):
             return None
-        return CheckSummary(entry["state"], ended_at.astimezone(SINGAPORE), validated_rows(entry["rows"]))
+        notes = entry.get("diagnostics", [])
+        if not isinstance(notes, list) or len(notes) not in (0, 4) or not all(isinstance(n, str) for n in notes):
+            return None
+        return CheckSummary(entry["state"], ended_at.astimezone(SINGAPORE), validated_rows(entry["rows"]), tuple(notes))
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None
 
 
 def write_summary(path, summary):
     write_atomic(path, {"version": 1, "ended_at": summary.ended_at.isoformat(timespec="seconds"),
-                        "state": summary.state, "rows": summary.rows})
+                        "state": summary.state, "rows": summary.rows,
+                        **({"diagnostics": summary.diagnostics} if summary.diagnostics else {})})
 
 
 def write_atomic(path, value):

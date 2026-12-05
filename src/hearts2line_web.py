@@ -178,8 +178,10 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True):
                 counts = [None] * len(counts)
             columns = "".join(f"<div><dt>{name}</dt><dd>{count if count is not None else '—'}</dd></div>"
                               for name, count in zip(("新增", "编辑", "重复", "跳过", "错误"), counts))
+            note = latest.diagnostics[len(lines)] if latest.diagnostics else ""
+            detail = f'<p class="sync-diagnostics">{escape(note)}</p>' if note else ""
             lines.append(f'<li data-sync-list="{member}-{kind}"><strong>{MEMBERS[member]} {KINDS[kind]}</strong>'
-                         f'<p class="list-outcome">{escape(result)}</p><dl class="sync-counts">{columns}</dl></li>')
+                         f'<p class="list-outcome">{escape(result)}</p>{detail}<dl class="sync-counts">{columns}</dl></li>')
         rows_html = (
             '<details class="sync-details"><summary>查看各列表明细</summary>'
             '<ul class="sync-results" aria-label="上次检查各列表结果">' + "".join(lines) + "</ul></details>"

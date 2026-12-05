@@ -6,7 +6,7 @@ const post = (id, day, flags = {}) => ({
     record: {url: "https://weverse.io/hearts2hearts/artist/1-" + id, day: "2026-12-" + day, offset_minutes: 480}, ...flags
 });
 const read = (rows, checkpoint, kind = "post") => scanIncrement({
-    open: async () => ({}), read: async index => rows[index] || {end:true}
+    open: async () => ({}), read: async index => rows[index] ? {batchEnd:index === rows.length - 1, ...rows[index]} : {end:true}
 }, kind, checkpoint);
 
 test("UTC+8 bootstrap includes every Dec 4 item and ignores a pinned old entry", async () => {
@@ -87,4 +87,28 @@ test("browser scans a second rendered batch with independent level-one identitie
     } finally {
         await browser.close();
     }
+});
+
+test("outside cards preserve old-date evidence until a verified batch boundary", async () => {
+    const oldA = post(8,"03"), oldB = post(7,"03");
+    const result = await read([oldA, {skipped:"outside_type"}, oldB, {skipped:"outside_type", batchEnd:true},
+        {boundary:"tail_unverified"}],null);
+    assert.equal(result.reason,"date_boundary");
+    assert.deepEqual(result.skipReasons,{outside_type:2});
+});
+
+test("an in-window card after two old cards is saved and disorder forces continued scanning", async () => {
+    const later = post(6,"04");
+    const result = await read([post(8,"03"), post(7,"03"), {...later,batchEnd:true},
+        post(5,"02"), {...post(4,"01"),batchEnd:true}, {boundary:"page_budget"}],null);
+    assert.deepEqual(result.records,[later.record]);
+    assert.equal(result.reason,"incomplete");
+    assert.equal(result.stop,"page_budget");
+});
+
+test("equal totals retain distinct reasons and the exact termination cause", async () => {
+    const result = await read([{skipped:"outside_type"}, {issue:"unidentified_reply"},
+        {issue:"date_unverified"}, {issue:"unidentified_reply"}, {boundary:"tail_unverified"}],null);
+    assert.deepEqual(result.skipReasons,{outside_type:1, unidentified_reply:2, date_unverified:1});
+    assert.equal(result.stop,"tail_unverified");
 });

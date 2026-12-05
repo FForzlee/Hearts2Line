@@ -472,7 +472,8 @@ async function main() {
                     const batch = await scanIncrement(historyPage(page, id, { navigate, gate }, 20, kind, true),
                         kind, marks[member + ":" + kind]);
                     records.push(...batch.records.map(record => ({ ...record, member, kind })));
-                    batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length });
+                    batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length,
+                        stop: batch.stop, skips: batch.skipReasons });
                     return { issue: batch.issue, skipped: batch.skipped };
                 },
                 interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,

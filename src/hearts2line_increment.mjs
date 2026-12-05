@@ -20,7 +20,18 @@ function identity(kind, record) {
 export async function scanIncrement(io, kind, previous) {
     const records = [];
     let head = null, skipped = 0, gap = false, lastDay = null, oldId = null, ordered = true;
-    const finish = (reason, issue) => ({ records, skipped, head, reason, issue });
+    const skipReasons = {};
+    let crossed = false;
+    function skip(cause, uncertain) {
+        skipped++;
+        skipReasons[cause] = (skipReasons[cause] || 0) + 1;
+        if (uncertain) {
+            gap = true;
+            oldId = null;
+            crossed = false;
+        }
+    }
+    const finish = (reason, issue, stop = issue || reason) => ({ records, skipped, head, reason, issue, stop, skipReasons });
     const opening = await io.open();
     if (opening.end) return finish("confirmed_end");
     if (opening.issue) return finish("incomplete", opening.issue);
@@ -31,27 +42,34 @@ export async function scanIncrement(io, kind, previous) {
         } catch {
             return finish("incomplete", "detail_unavailable");
         }
-        if (row.end) return finish(gap ? "incomplete" : "confirmed_end");
-        if (row.boundary || row.stop || HARD_PAUSES.has(row.issue)) return finish("incomplete", row.issue);
+        if (row.end) return finish(gap ? "incomplete" : "confirmed_end", undefined, "confirmed_end");
+        if (row.boundary || row.stop || HARD_PAUSES.has(row.issue)) return finish("incomplete", row.issue, row.boundary || row.issue);
         if (row.skipped || !row.record) {
-            skipped++;
-            if (!["restricted", "outside_type", "post_password"].includes(row.skipped)) gap = true;
-            oldId = null;
-            continue;
-        }
-        const day = localDay(row.record), id = identity(kind, row.record);
-        if (!day || !id) { skipped++; gap = true; oldId = null; continue; }
-        if (day >= cutoff) records.push(row.record);
-        if (row.pinned || row.ambiguous) continue;
-        if (lastDay && day > lastDay) ordered = false;
-        lastDay = day;
-        if (day >= cutoff) {
-            head ??= id;
-            oldId = null;
-            if (ordered && id === previous) return finish(gap ? "incomplete" : "checkpoint");
+            const cause = row.skipped || row.issue || "detail_unavailable";
+            skip(cause, !["outside_type", "restricted", "post_password"].includes(cause));
         } else {
-            if (ordered && oldId && oldId !== id) return finish(gap ? "incomplete" : "date_boundary");
-            oldId = id;
+            const day = localDay(row.record), id = identity(kind, row.record);
+            if (!day || !id) {
+                skip(!day ? "date_unverified" : "identity_unverified", true);
+            } else {
+                if (day >= cutoff) records.push(row.record);
+                if (!row.pinned) {
+                    if (lastDay && day > lastDay) ordered = false;
+                    lastDay = day;
+                }
+                if (!row.pinned && !row.ambiguous) {
+                    if (day >= cutoff) {
+                        head ??= id;
+                        oldId = null;
+                        crossed = false;
+                        if (ordered && id === previous) return finish(gap ? "incomplete" : "checkpoint", undefined, "checkpoint");
+                    } else {
+                        if (oldId && oldId !== id) crossed = true;
+                        oldId = id;
+                    }
+                }
+            }
         }
+        if (row.batchEnd && ordered && crossed && !gap) return finish("date_boundary");
     }
 }

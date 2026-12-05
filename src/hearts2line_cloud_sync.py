@@ -33,6 +33,29 @@ def collect_online(checkpoints=None):
 COVERAGE = {"checkpoint", "date_boundary", "confirmed_end", "incomplete"}
 
 
+REASONS = {**RESULTS, "page_budget": "达到批次上限", "tail_unverified": "列表未增长，末尾未经确认",
+           "list_shifted": "列表顺序变化", "batch_shifted": "批次顺序变化", "repeat_batch": "重复批次",
+           "outside_type": "范围外活动", "restricted": "受限内容", "reply_or_unmatched": "回复未能匹配",
+           "unidentified_reply": "无法识别回复", "identity_unverified": "身份未核实",
+           "detail_unavailable": "详情读取失败"}
+
+
+def batch_diagnostics(report):
+    batches = {(b["member"], b["kind"]): b for b in report.get("batches", [])}
+    if "batches" not in report or (batches and not any("stop" in b for b in batches.values())):
+        return ()
+    notes = []
+    for row in report["rows"]:
+        batch = batches.get((row["member"], row["kind"]), {})
+        counts = batch.get("skips", {})
+        if any(type(n) is not int or n < 0 for n in counts.values()) or sum(counts.values()) != row["skipped"]:
+            raise ValueError("Invalid skip counts")
+        detail = "、".join(f"{REASONS.get(key, '其他')} {n}" for key, n in counts.items()) or "无"
+        stop = row["result"] if row["errors"] and row["result"] in RESULTS else batch.get("stop", row["result"])
+        notes.append(f"跳过明细：{detail}。停止原因：{REASONS.get(stop, '其他读取异常')}。")
+    return tuple(notes)
+
+
 def apply_batches(store, report):
     rows = [dict(row) for row in report["rows"]]
     if [(r["member"], r["kind"]) for r in rows] != list(LISTS):

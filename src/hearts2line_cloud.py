@@ -22,7 +22,7 @@ import webbrowser
 
 from hearts2line_archive import ArchiveError, HOSTS, MANIFEST, load_shards, memory_shards, parse_manifest
 from hearts2line_cloud_sync import (TOKEN_ENV, BranchChanged, GitHubWriter, UploadError, UploadUnconfirmed,
-                                   apply_round, collect_online, prepare_change)
+                                   apply_round, batch_diagnostics, collect_online, prepare_change)
 from hearts2line_data import Store
 from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
 from hearts2line_web_sync import CheckSummary, SyncStatus, read_summary, write_atomic, write_summary
@@ -170,8 +170,8 @@ class CloudState:
             except RuntimeError:
                 self._finish_check("failed", ())
 
-    def _finish_check(self, state, rows):
-        latest = CheckSummary(state, datetime.now(timezone.utc), rows)
+    def _finish_check(self, state, rows, diagnostics=()):
+        latest = CheckSummary(state, datetime.now(timezone.utc), rows, diagnostics)
         failed = False
         if self.summary_path:
             try:
@@ -216,6 +216,7 @@ class CloudState:
                 original.store.db.backup(staged.db)
             before, _ = memory_shards(staged)
             state, rows = apply_round(staged, report)
+            diagnostics = batch_diagnostics(report)
             change = prepare_change(staged, before, original.entries)
             counts = dict(original.counts)
             if change is not None:
@@ -255,7 +256,7 @@ class CloudState:
                 elif state != "failed":
                     self.upload_status = "unchanged"
                     self._confirm_marks(original.version)
-                self._finish_check(state, rows)
+                self._finish_check(state, rows, diagnostics)
         except Exception:
             # Suppress worker output and exception values, which may include source text.
             with self.lock:
