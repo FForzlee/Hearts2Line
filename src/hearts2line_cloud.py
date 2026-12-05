@@ -25,7 +25,7 @@ from hearts2line_cloud_sync import (TOKEN_ENV, BranchChanged, GitHubWriter, Uplo
                                    apply_round, collect_online, prepare_change)
 from hearts2line_data import Store
 from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
-from hearts2line_web_sync import CheckSummary, SyncStatus, read_summary, write_summary
+from hearts2line_web_sync import CheckSummary, SyncStatus, read_summary, write_atomic, write_summary
 
 REPOSITORY = "FForzlee/Hearts2Line"
 BRANCH = "main"
@@ -110,6 +110,8 @@ class CloudState:
         self.writer = writer
         self.summary_path = summary_path
         self.check = SyncStatus(latest=read_summary(summary_path) if summary_path else None)
+        self.pending_marks = None
+        self.mark_path = summary_path.with_suffix(".increment.json") if summary_path else None
         self.pending = None
         self.uploading = False
         self.upload_generation = 0
@@ -179,12 +181,34 @@ class CloudState:
                 failed = True
         self.check = SyncStatus(self.check.generation, state, latest, failed)
 
+    def _marks(self, version):
+        if self.mark_path:
+            try:
+                raw = json.loads(self.mark_path.read_text(encoding="utf-8"))
+                if (isinstance(raw, dict) and raw.get("version") == version
+                        and raw.get("since") == "2026-12-04" and isinstance(raw.get("heads"), dict)):
+                    return {key: head for key, head in raw["heads"].items()
+                            if isinstance(head, str) and re.fullmatch(r"(post|comment|reply):[0-9]+-[0-9]+", head)}
+            except (ValueError, OSError):
+                pass
+        return {}
+
+    def _confirm_marks(self, version):
+        if self.pending_marks is not None and self.mark_path:
+            try:
+                self.mark_path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(self.mark_path, {"version": version, "since": "2026-12-04", "heads": self.pending_marks})
+            except OSError:
+                self.error = "检查位置未能保存，下次会重新核对。"
+        self.pending_marks = None
+
     def _check(self, original):
         staged = None
         change = None
         state, rows = "failed", ()
         try:
-            report = self.collector()
+            heads = self._marks(original.version)
+            report = self.collector(heads)
             staged = Store(":memory:", HOSTS, check_same_thread=False)
             with self.lock:
                 if self.closed:
@@ -212,6 +236,17 @@ class CloudState:
                 self.snapshot = replace(original, store=staged, counts=counts)
                 staged = None
                 original.store.close()
+                if "batches" in report:
+                    for batch in report["batches"]:
+                        key = batch["member"] + ":" + batch["kind"]
+                        raw_row = next(row for row in report["rows"] if (row["member"], row["kind"]) ==
+                                       (batch["member"], batch["kind"]))
+                        if batch["reason"] != "incomplete" and not raw_row["errors"]:
+                            if batch["head"]:
+                                heads[key] = batch["head"]
+                            else:
+                                heads.pop(key, None)
+                    self.pending_marks = heads
                 if change is not None:
                     self.pending = change
                     self.uploading = True
@@ -219,6 +254,7 @@ class CloudState:
                     self.upload_status = "pending"
                 elif state != "failed":
                     self.upload_status = "unchanged"
+                    self._confirm_marks(original.version)
                 self._finish_check(state, rows)
         except Exception:
             # Suppress worker output and exception values, which may include source text.
@@ -286,6 +322,7 @@ class CloudState:
                                         manifest_sha256=manifest_sha)
                 self.pending = None
                 self.error = None
+                self._confirm_marks(saved)
             self.upload_status, self.upload_error = outcome, detail
             self.uploading = False
 

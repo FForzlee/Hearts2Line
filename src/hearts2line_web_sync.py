@@ -16,6 +16,8 @@ from hearts2line_data import SINGAPORE
 
 LISTS = (("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment"))
 RESULTS = {
+    "checkpoint": "已查到上次位置", "date_boundary": "已覆盖至 12 月 4 日",
+    "confirmed_end": "已查至列表末尾", "incomplete": "覆盖未完成",
     "inserted": "已保存", "updated": "已编辑", "duplicate": "已存且无变化",
     "empty_list": "首批为空", "no_eligible": "首批未发现合格记录",
     "login_required": "登录已过期或会话不可用", "account_verification": "官方页面要求验证",
@@ -136,13 +138,17 @@ def read_summary(path):
 
 
 def write_summary(path, summary):
+    write_atomic(path, {"version": 1, "ended_at": summary.ended_at.isoformat(timespec="seconds"),
+                        "state": summary.state, "rows": summary.rows})
+
+
+def write_atomic(path, value):
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                 prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump({"version": 1, "ended_at": summary.ended_at.isoformat(timespec="seconds"),
-                       "state": summary.state, "rows": summary.rows}, stream, ensure_ascii=False)
+            json.dump(value, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)

@@ -114,8 +114,7 @@ export async function runHistory(io, { cards, batch }) {
     return finish(proof ? "date_boundary_confirmed" : reason);
 }
 
-export function historyPage(page, member, io, pageBudget) {
-    const kind = "comment";
+export function historyPage(page, member, io, pageBudget, kind = "comment", incremental = false) {
     let hints, pages, ready;
     const rendering = { initial: 0, advances: [] };
     const reload = async () => {
@@ -123,10 +122,19 @@ export function historyPage(page, member, io, pageBudget) {
         ready = !result.issue;
         return result;
     };
+    const confirmedEnd = async () => incremental && await page
+        .locator('[class~="profile-member-id-_-tabpanel"]')
+        .getByText(/^(?:没有更多(?:帖子|评论)|暂无更多|no more (?:posts|comments))。?$/i)
+        .first().isVisible();
     return {
         rendering,
         async open() {
             const result = await reload();
+            if (incremental && result.issue === "list_unrecognized") {
+                const empty = page.locator('[class~="profile-member-id-_-tabpanel"] [class*="empty"]:visible')
+                    .filter({ hasText: /没有(?:帖子|评论)|暫無|暂无|no (?:posts|comments)|게시(?:글|물)이 없|댓글이 없/i });
+                if (await empty.count()) return { end: true };
+            }
             hints = result.hints;
             rendering.initial = hints?.length || 0;
             pages = 1;
@@ -144,11 +152,14 @@ export function historyPage(page, member, io, pageBudget) {
             const gate = await io.gate(page, true);
             if (gate) return { issue: gate, stop: true };
             if (index >= hints.length) {
-                if (pages >= pageBudget) return { boundary: "page_budget" };
                 const current = await snapshot(page, kind);
                 if (hints.some((hint, i) => current[i] !== hint)) return { issue: "list_shifted", stop: true };
+                if (current.length === hints.length && await confirmedEnd()) return { end: true };
+                if (pages >= pageBudget) return { boundary: "page_budget" };
                 const next = current.length > hints.length ? { hints: current } : await openNext(page, kind, hints, io);
-                if (next.issue === "no_batch_growth") return { boundary: "tail_unverified" };
+                if (next.issue === "no_batch_growth") {
+                    return await confirmedEnd() ? { end: true } : { boundary: "tail_unverified" };
+                }
                 if (next.issue) return { issue: next.issue, stop: true };
                 rendering.advances.push({ from: hints.length, to: next.hints.length,
                     added: next.hints.length - hints.length, trigger: current.length > hints.length ? "already_loaded" : "scroll" });
@@ -160,18 +171,23 @@ export function historyPage(page, member, io, pageBudget) {
                 return { issue: "list_shifted", stop: true };
             }
             const before = page.url();
-            const result = await readActivityCard(page, activityCards(page, kind).nth(index), kind, member, io.gate)
+            const card = activityCards(page, kind).nth(index);
+            const pinned = incremental && await card.evaluate(node => {
+                const marker = '[class*="pinned" i], [class*="pin-badge" i], [aria-label*="pinned" i], [title*="置顶"], [data-pinned="true"]';
+                return node.matches(marker) || Boolean(node.querySelector(marker));
+            });
+            const result = await readActivityCard(page, card, kind, member, io.gate, incremental)
                 .catch(() => ({ issue: "detail_unavailable" }));
             ready = before === page.url();
             const after = await io.gate(page, true);
             if (HARD_PAUSES.has(after)) return { issue: after, stop: true };
             if (HARD_PAUSES.has(result.issue)) return result;
-            if (result.issue === "post_password" || after === "post_password") {
+            if (result.passwordDialog || result.issue === "post_password" || after === "post_password") {
                 // A same-tab dialog can leave the URL unchanged and block the next card.
                 ready = false;
-                return { skipped: "post_password" };
+                if (!result.record?.password_post) return { skipped: "post_password" };
             }
-            return result;
+            return { ...result, pinned, ambiguous: incremental && hints.indexOf(hints[index]) !== hints.lastIndexOf(hints[index]) };
         },
     };
 }

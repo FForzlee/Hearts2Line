@@ -13,14 +13,15 @@ from urllib.request import Request
 from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, load_shards, memory_shards
 from hearts2line_data import Store
 from hearts2line_sync import save
-from hearts2line_web_sync import LISTS, browser_command, normalize_report_rows
+from hearts2line_web_sync import LISTS, RESULTS, browser_command, normalize_report_rows
 
 TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
 
 
-def collect_online():
+def collect_online(checkpoints=None):
     command, environment = browser_command("sync", "--cloud")
     environment = {key: value for key, value in environment.items() if key.upper() != TOKEN_ENV}
+    environment["HEARTS2LINE_CHECKPOINTS"] = json.dumps(checkpoints or {})
     process = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, encoding="utf-8", check=False,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -29,7 +30,53 @@ def collect_online():
     return json.loads(process.stdout)
 
 
+COVERAGE = {"checkpoint", "date_boundary", "confirmed_end", "incomplete"}
+
+
+def apply_batches(store, report):
+    rows = [dict(row) for row in report["rows"]]
+    if [(r["member"], r["kind"]) for r in rows] != list(LISTS):
+        raise ValueError("Unexpected list order")
+    records = report["records"]
+    batches = {(b["member"], b["kind"]): b for b in report["batches"]}
+    if len(batches) != len(report["batches"]) or not batches.keys() <= set(LISTS):
+        raise ValueError("Unexpected batches")
+    if not isinstance(records, list):
+        raise ValueError("Invalid collection records")
+    offset = 0
+    for key, row in zip(LISTS, rows):
+        batch = batches.get(key)
+        if batch is None:
+            if not row["errors"] and row["result"] != "not_checked":
+                raise ValueError("Missing scan")
+            continue
+        count, reason = batch["count"], batch["reason"]
+        if type(count) is not int or count < 0 or offset + count > len(records) or reason not in COVERAGE:
+            raise ValueError("Invalid batch")
+        head = batch["head"]
+        if head is not None and (not isinstance(head, str) or not re.fullmatch(r"(post|comment|reply):[0-9]+-[0-9]+", head)):
+            raise ValueError("Invalid head")
+        row.update(inserted=0, updated=0, duplicate=0)
+        for record in records[offset:offset + count]:
+            if (record["member"], record["kind"]) != key or "pause" in record:
+                raise ValueError("Invalid list membership")
+            counts = save(store, record, cloud=True)
+            row["inserted"] += counts["inserted"]
+            row["updated"] += counts["updated"]
+            row["duplicate"] += int(not any(counts.values()))
+        offset += count
+        if not row["errors"] or row["result"] not in RESULTS:
+            row["result"] = reason
+        if reason == "incomplete":
+            row["errors"] = max(row["errors"], 1)
+    if offset != len(records):
+        raise ValueError("Unexpected records")
+    return ("paused" if any(r["errors"] for r in rows) else "complete"), normalize_report_rows(rows)
+
+
 def apply_round(store, report):
+    if "batches" in report:
+        return apply_batches(store, report)
     rows = [dict(row) for row in report["rows"]]
     normalize_report_rows(rows)
     records = report["records"]

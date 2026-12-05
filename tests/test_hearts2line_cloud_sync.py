@@ -145,7 +145,8 @@ class CloudSyncTests(TestCase):
         self.port = self.cloud.server_port
         self.serve(self.cloud)
 
-    def collect(self):
+    def collect(self, heads):
+        self.last_heads = dict(heads)
         self.rounds += 1
         if self.before_return:
             self.before_return()
@@ -182,6 +183,60 @@ class CloudSyncTests(TestCase):
                 return state
             sleep(.01)
         self.fail("Check or upload did not finish")
+
+    def test_password_post_link_survives_archive_and_replay(self):
+        self.refresh()
+        locked = record("ian", "post")
+        del locked["body"]
+        locked["password_post"] = True
+        self.report = round_report((locked, record("stella", "post")))
+        self.post()
+        self.assertEqual(self.done()["upload_status"], "saved")
+        page = request(self.port)[2]
+        self.assertIn("密码帖", page)
+        self.assertIn(locked["url"], page)
+        recovered = self.source.load(self.remote.version)
+        with closing(recovered.store):
+            row = recovered.store.db.execute("SELECT visibility, body_text FROM events WHERE official_url=?",
+                                            (locked["url"],)).fetchone()
+            self.assertEqual(tuple(row), ("restricted", None))
+        self.post()
+        self.assertEqual(self.done()["upload_status"], "unchanged")
+
+    def test_incremental_partial_upload_retry_and_reopen(self):
+        self.refresh()
+        posts = [dict(record("ian", "post"), url=f"https://weverse.io/hearts2hearts/artist/1-{90+i}")
+                 for i in range(5)]
+        reply = record("ian", "comment", parent=PARENT_BODY)
+        self.report = round_report(posts + [reply])
+        self.report["batches"] = []
+        for i, row in enumerate(self.report["rows"]):
+            row.update(result="no_eligible", duplicate=0)
+            self.report["batches"].append(dict(member=row["member"], kind=row["kind"],
+                head=["post:1-90", "reply:0-80002", None, None][i],
+                reason=["date_boundary", "incomplete", "confirmed_end", "confirmed_end"][i],
+                count=[5, 1, 0, 0][i]))
+        self.remote.failure = True
+        self.post()
+        self.assertTrue(self.done()["pending"])
+        self.assertFalse(self.cloud.state.mark_path.exists())
+        self.remote.failure = False
+        self.retry()
+        self.assertEqual(self.done()["upload_status"], "saved")
+        self.assertEqual(len(self.remote.commits), 1)
+        expected = {"ian:post": "post:1-90"}
+        self.assertEqual(self.cloud.state._marks(SECOND), expected)
+        with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
+            self.assertEqual(fresh.state._marks(SECOND), expected)
+            self.assertEqual(fresh.state._marks(FIRST), {})
+            self.assertEqual(fresh.state.check.latest.rows[1][-1], "覆盖未完成")
+        with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as reopened:
+            reopened.state._refresh(None)
+            reopened.state._check(reopened.state.snapshot)
+            self.assertEqual(reopened.state.upload_status, "unchanged")
+            self.assertEqual(self.last_heads, expected)
+            self.assertEqual(reopened.state.check.latest.rows[0][2], 5)
+        self.assertEqual(len(self.remote.commits), 1)
 
     def test_only_explicit_checks_and_request_guards(self):
         self.assertIn('type="submit" disabled>检查新动态', request(self.port)[2])

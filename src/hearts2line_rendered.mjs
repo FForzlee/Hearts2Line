@@ -215,12 +215,28 @@ export async function cardHints(cards, kind) {
     }), kind);
 }
 
-export async function readActivityCard(page, card, kind, memberId, detectGate) {
-    if (await card.locator("[class*='secret_post']:visible").count()) return { skipped: "restricted" };
+export async function readActivityCard(page, card, kind, memberId, detectGate, includeReplies = false) {
+    const marked = await card.locator("[class*='secret_post']:visible").count();
+    let lockedRecord = null;
+    if (includeReplies && kind === "post" && new URL(page.url()).pathname === new URL(activityUrl(memberId, kind)).pathname) {
+        const date = renderedDate(await evidence(card, cls("avatar-decorator-_-subtitle")));
+        if (date) lockedRecord = { author_id: memberId, password_post: true, ...date };
+    }
+    let listPostUrl = null;
+    if (lockedRecord) {
+        const hrefs = await card.evaluate(node => [
+            node.closest("a[href]")?.href, ...Array.from(node.querySelectorAll("a[href]"), a => a.href),
+        ].filter(Boolean));
+        const urls = new Set(hrefs.map(href => officialActivityUrl(href, "post")?.url).filter(Boolean));
+        if (urls.size === 1) listPostUrl = [...urls][0];
+    }
+    if (marked && listPostUrl) return { record: { ...lockedRecord, url: listPostUrl } };
+    if (marked && !lockedRecord) return { skipped: "restricted" };
     let preview, profileName;
     if (kind === "comment") {
         profileName = await readText(page, cls("profile-info-description-v2-_-profile_name"));
         preview = {
+            rootText: await readText(card, cls("profile-comment-item-parent-_-text")),
             author: await readText(card, cls("profile-comment-item-content-_-name")),
             body: await readText(card, cls("profile-comment-item-content-_-text")),
             time: await readText(card, cls("profile-comment-item-content-_-date")),
@@ -232,17 +248,31 @@ export async function readActivityCard(page, card, kind, memberId, detectGate) {
         const current = detailPage || page;
         const target = officialActivityUrl(current.url(), kind);
         const gate = await detectGate(current);
+        if ((gate === "post_password" || (marked && !gate)) && lockedRecord) {
+            const url = target?.url || listPostUrl;
+            if (url && (!target || !listPostUrl || target.url === listPostUrl))
+                return { record: { ...lockedRecord, url }, passwordDialog: gate === "post_password" };
+            return { skipped: "restricted" };
+        }
         if (gate) return { issue: gate };
         if (!target) {
             const landed = new URL(current.url());
             if (kind === "comment" && landed.origin === origin) {
                 if (landed.pathname.includes("/moment/")) return { skipped: "outside_type" };
-                if (landed.searchParams.has("anchor")) return { skipped: "outside_type" };
+                if (landed.searchParams.has("anchor")) {
+                    if (!includeReplies) return { skipped: "outside_type" };
+                    const reply = await readThreadReply(current, memberId, preview, profileName);
+                    return reply ? { record: reply } : { issue: "unidentified_reply" };
+                }
             }
             return { issue: "page_mismatch" };
         }
         const detail = kind === "post" ? await readPost(current, target, memberId)
             : await readComment(current, target, memberId, profileName, preview);
+        if (includeReplies && kind === "comment" && (detail.skipped === "reply_or_unmatched" || detail.issue === "author_mismatch")) {
+            const reply = await readThreadReply(current, memberId, preview, profileName);
+            if (reply) return { record: reply };
+        }
         return { candidate: target.url, ...detail };
     } finally {
         if (detailPage && detailPage !== page) await detailPage.close();

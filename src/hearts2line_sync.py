@@ -118,7 +118,8 @@ def confirmed_or_pending(store, record, scope, kind, member, platform_id):
         elif kind == "comment" and record.get("independent_comment_id") != comment_id:
             raise ValueError("Missing independent level-one comment identity")
         body = record.get("body")
-        if not isinstance(body, str) or not body.strip():
+        locked = kind == "post" and record.get("password_post") is True
+        if not locked and (not isinstance(body, str) or not body.strip()):
             raise ValueError("Missing rendered body")
         day = date.fromisoformat(record["day"])
         offset = record.get("offset_minutes")
@@ -127,12 +128,12 @@ def confirmed_or_pending(store, record, scope, kind, member, platform_id):
             raise ValueError("Missing time zone evidence")
         publication = Publication(instant=instant, observed_date=day, offset_minutes=offset)
         publication.stored_fields()
-        content = Body("complete", body)
+        content = Body() if locked else Body("complete", body)
 
     return Event(
         kind, event_id,
         observation_key=observation_key, publication=publication,
-        body=content, visibility="visible", official_url=url,
+        body=content, visibility="restricted" if kind == "post" and record.get("password_post") is True else "visible", official_url=url,
         root_post_ref=None if kind == "post" else post_id,
         parent_comment_ref=comment_id if kind == "reply" else None,
     )

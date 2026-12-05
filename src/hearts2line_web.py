@@ -31,7 +31,7 @@ PAGE_SIZES = (3, 10, 20)
 FORM_LIMIT = 512
 SNIPPET_THRESHOLD = 300
 SNIPPET_CONTEXT = 85
-CHECKED_RESULTS = {RESULTS[key] for key in ("inserted", "updated", "duplicate", "empty_list", "no_eligible")}
+CHECKED_RESULTS = {RESULTS[key] for key in ("inserted", "updated", "duplicate", "empty_list", "no_eligible", "checkpoint", "date_boundary", "confirmed_end")}
 LOGIN_RESULTS = {RESULTS["login_required"], RESULTS["community_members_only"],
                  *(f'{RESULTS["login_required"]}（{reason}）' for reason in LOGIN_EVIDENCE.values())}
 STATIC = Path(__file__).with_name("hearts2line_web.css")
@@ -143,9 +143,12 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True):
     target = escape("/sync" + return_target(query)[1:])
     latest = job.latest
     source = "当前时间线" if cloud else "本地历史"
-    progress = (f'<p role="status" data-sync-state="running">正在检查首批合格记录，仍可阅读{source}。</p>'
+    activity = "增量检查四个列表" if cloud else "检查首批合格记录"
+    progress = (f'<p role="status" data-sync-state="running">正在{activity}，仍可阅读{source}。</p>'
                 if running else "")
     summary = "" if running else '<p>每个列表最多保存一条符合条件的动态。</p>'
+    if cloud and not running:
+        summary = "<p>首次从 12 月 4 日起检查，之后逐路查到上次位置。</p>"
     rows_html = ""
     warning = ""
     if latest:
@@ -330,6 +333,8 @@ def event_card(store, row, query, show_date, root_url, *, cloud=False):
         links.append(official_link(event_url, "在 Weverse 查看原页"))
     media_only = row["kind"] == "post" and row["body_status"] == "empty" and bool(media)
     body = "" if media_only else f'<div class="artist-copy">{body_html(row, query)}</div>'
+    if row["kind"] == "post" and row["visibility"] == "restricted":
+        body = '<p class="note">密码帖 · 需要密码才能查看原帖</p>' + (body if row["body_text"] else "")
     link_class = "official-links media-only" if media_only else "official-links"
     links_html = f'<div class="{link_class}">{"".join(links)}</div>' if links else ""
     return f"""

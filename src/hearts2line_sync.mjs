@@ -1,4 +1,5 @@
 import { historyPage, runHistory } from "./hearts2line_history.mjs";
+import { scanIncrement } from "./hearts2line_increment.mjs";
 import { runBounded } from "./hearts2line_backfill.mjs";
 import { discoverOne, listReadIssue } from "./hearts2line_rendered.mjs";
 import { spawnSync } from "node:child_process";
@@ -228,6 +229,7 @@ export async function runRound(page, reader, database, {
     discover = discoverOne,
     save = (record) => bridge(["save", "--database", database], record),
     recordPauses = true,
+    probeFirstList = false,
     interrupt = () => null,
 } = {}) {
     const rows = [];
@@ -245,7 +247,7 @@ export async function runRound(page, reader, database, {
             row.result = "not_checked";
             continue;
         }
-        const beforeRead = interrupt() || globalPause || (rows.length === 1 && firstListOnly ? initialIssue : null);
+        const beforeRead = interrupt() || globalPause || (rows.length === 1 && firstListOnly && !probeFirstList ? initialIssue : null);
         const outcome = beforeRead ? { issue: beforeRead } : await discover(
             page, id, kind, navigate, visibleGate,
         ).catch(() => ({ issue: "body_not_found" }));
@@ -460,10 +462,22 @@ async function main() {
             });
         }
         if (cloud) {
+            const marks = JSON.parse(process.env.HEARTS2LINE_CHECKPOINTS || "{}");
+            const batches = [];
+            const records = [];
             const round = await collectRound(page, {
+                probeFirstList: true,
+                async discover(page, id, kind, navigate, gate) {
+                    const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
+                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate }, 20, kind, true),
+                        kind, marks[member + ":" + kind]);
+                    records.push(...batch.records.map(record => ({ ...record, member, kind })));
+                    batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length });
+                    return { issue: batch.issue, skipped: batch.skipped };
+                },
                 interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
             });
-            console.log(JSON.stringify(round));
+            console.log(JSON.stringify({ ...round, records, batches }));
             return round.rows.some(row => row.paused > 0) ? 2 : 0;
         }
         const rounds = mode === "verify" ? 2 : 1;
