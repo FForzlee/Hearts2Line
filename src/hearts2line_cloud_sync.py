@@ -5,29 +5,98 @@ from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPException
 import json
+from queue import Empty
 import re
-import subprocess
+from subprocess import TimeoutExpired
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, load_shards, memory_shards
 from hearts2line_data import Store
 from hearts2line_sync import save
-from hearts2line_web_sync import LISTS, RESULTS, browser_command, normalize_report_rows
+from hearts2line_web_sync import LISTS, RESULTS, TOKEN_ENV, browser_command, normalize_report_rows
+from hearts2line_worker import collection_worker
 
-TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
+
+COLLECTION_IDLE_SECONDS = 120
+COLLECTION_STAGES = {
+    "startup": "正在启动专用浏览器",
+    "preflight": "正在确认浏览器会话",
+    "open": "正在打开列表",
+    "restore": "正在返回列表并恢复阅读位置",
+    "next": "正在加载下一批",
+    "card": "正在读取卡片和链接",
+    "closing": "正在关闭专用浏览器并确认采集结束",
+}
+PROGRESS_ORDER = {stage: i for i, stage in enumerate(("preflight", "open", "restore", "next", "card"))}
 
 
-def collect_online(checkpoints=None):
+class CollectionStalled(TimeoutError):
+    def __init__(self, last, seconds):
+        super().__init__("Collection stopped making progress")
+        self.last, self.seconds = last, seconds
+
+
+def progress_position(update, selected):
+    if not isinstance(update, dict):
+        return None
+    pair = update.get("member"), update.get("kind")
+    stage, count, step = update.get("stage"), update.get("count"), update.get("step", 0)
+    if (pair not in selected or not isinstance(stage, str) or stage not in PROGRESS_ORDER
+            or type(count) is not int or count < 0 or type(step) is not int or not 0 <= step <= 20
+            or (stage != "restore" and step) or (stage in ("preflight", "open") and count)):
+        return None
+    return selected.index(pair), count, PROGRESS_ORDER[stage], step
+
+
+def collect_online(checkpoints=None, progress=None, selected=LISTS, *, worker=collection_worker,
+                   clock=monotonic, idle_timeout=COLLECTION_IDLE_SECONDS):
     command, environment = browser_command("sync", "--cloud")
-    environment = {key: value for key, value in environment.items() if key.upper() != TOKEN_ENV}
     environment["HEARTS2LINE_CHECKPOINTS"] = json.dumps(checkpoints or {})
-    process = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, encoding="utf-8", check=False,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if process.returncode not in (0, 2) or not process.stdout:
-        raise ValueError("Collection did not return a completed report")
-    return json.loads(process.stdout)
+    environment["HEARTS2LINE_SELECTED"] = json.dumps([":".join(pair) for pair in selected])
+    environment["HEARTS2LINE_MANAGED_WORKER"] = "1"
+    member, kind = selected[0]
+    last = dict(member=member, kind=kind, stage="startup", count=0)
+    position = (-1, 0, 0, 0)
+    deadline = clock() + idle_timeout
+    report = None
+    with worker(command, environment) as (process, receive):
+        while True:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise CollectionStalled(last, idle_timeout)
+            try:
+                line = receive(timeout=remaining)
+                if clock() >= deadline:
+                    raise CollectionStalled(last, idle_timeout)
+                if line is None:
+                    status = process.wait(timeout=max(0, deadline - clock()))
+                    break
+            except (Empty, TimeoutExpired):
+                raise CollectionStalled(last, idle_timeout) from None
+            if isinstance(line, Exception):
+                raise ValueError("Collection output could not be read") from line
+            message = json.loads(line)
+            if report is not None or not isinstance(message, dict):
+                raise ValueError("Unexpected collection output")
+            if "progress" in message:
+                update = message["progress"]
+                current = progress_position(update, selected)
+                if current is None or current <= position:
+                    continue
+                last, position = update, current
+            else:
+                if not all(isinstance(message.get(key), list) for key in ("rows", "records", "batches")):
+                    raise ValueError("Invalid collection report")
+                report = message
+                last = dict(last, stage="closing", step=0)
+            deadline = clock() + idle_timeout
+            if progress:
+                progress(last)
+        if status not in (0, 2) or report is None:
+            raise ValueError("Collection did not return a completed report")
+    return report
 
 
 COVERAGE = {"checkpoint", "date_boundary", "confirmed_end", "incomplete"}
@@ -70,7 +139,7 @@ def apply_batches(store, report):
     for key, row in zip(LISTS, rows):
         batch = batches.get(key)
         if batch is None:
-            if not row["errors"] and row["result"] != "not_checked":
+            if not row["errors"] and row["result"] not in ("not_checked", "not_selected"):
                 raise ValueError("Missing scan")
             continue
         count, reason = batch["count"], batch["reason"]

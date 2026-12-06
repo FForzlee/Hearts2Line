@@ -1,7 +1,7 @@
 """Offline storage and the source-page contract for Hearts2Line."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import re
@@ -22,6 +22,7 @@ PUBLICATION_FIELDS = (
     "published_at_utc", "observed_date", "observed_offset_minutes", "date_precision",
     "earliest_utc", "latest_exclusive_utc",
 )
+PROFILE_OBSERVATION = re.compile(r"profile-card:[a-z0-9_-]+:[a-f0-9]{64}(?:\.[1-9][0-9]*)?")
 
 
 _NO_CURSOR_CHECK = object()
@@ -120,6 +121,7 @@ class Event:
     root_post_ref: str | None = None
     parent_comment_ref: str | None = None
     media: tuple[Media, ...] | None = None
+    observation_ambiguous: bool = False
 
 
 @dataclass(frozen=True)
@@ -294,8 +296,36 @@ class Store:
                WHERE (o.source, o.community, o.observation_key) = (?, ?, ?)""",
             (*namespace, observation_key),
         ).fetchone()
+        profile_card = observation_key is not None and PROFILE_OBSERVATION.fullmatch(observation_key)
+        if profile_card and observed is not None and observed["member_key"] == scope.member_key:
+            bound = observed["platform_event_id"]
+            if platform_id is None and bound is not None:
+                # A fallback replay can still be labelled as a reply after promotion.
+                return False, False
+            if platform_id is not None and (
+                (bound is not None and (bound, observed["kind"]) != (platform_id, event.kind))
+                or (observed["official_url"] and observed["official_url"] != event.official_url)
+            ):
+                event = replace(event, observation_key=None)
+                observation_key, observed = None, None
+        if profile_card and platform_id is not None and observation_key is not None:
+            # Occurrence numbers preserve cards within a scan and can shift between scans.
+            base = observation_key.split(".", 1)[0]
+            if event.observation_ambiguous or base != observation_key or self.db.execute(
+                """SELECT 1 FROM event_observations WHERE (source, community) = (?, ?)
+                   AND observation_key GLOB ? LIMIT 1""", (*namespace, base + ".*"),
+            ).fetchone():
+                event = replace(event, observation_key=None)
+                observation_key, observed = None, None
+        promoting_card = (
+            profile_card and observed is not None and observed["platform_event_id"] is None
+            and observed["kind"] == "reply" and event.kind == "comment" and platform_id is not None
+        )
         for row in (existing, observed):
-            if row is not None and (row["kind"] != event.kind or row["member_key"] != scope.member_key):
+            if row is not None and (
+                (row["kind"] != event.kind and not (promoting_card and row is observed))
+                or row["member_key"] != scope.member_key
+            ):
                 raise ValueError("An event identity already belongs to another type or member")
         if observed is not None and platform_id is not None and (
             observed["platform_event_id"] not in (None, platform_id)
@@ -337,7 +367,17 @@ class Store:
             self.db.execute(
                 f"UPDATE events SET {assignments} WHERE id = ?", (*changes.values(), event_id)
             )
+        if profile_card and observed is not None:
+            self._prune_profile_quote(namespace, observed["parent_comment_ref"], fields["parent_comment_ref"])
         return False, bool(duplicate or alias_added or changes or media_changed)
+
+    def _prune_profile_quote(self, namespace, previous, current):
+        if previous != current and previous and PROFILE_OBSERVATION.fullmatch(previous):
+            self.db.execute(
+                """DELETE FROM context AS c WHERE (source, community, kind, platform_event_id) = (?, ?, 'comment', ?)
+                   AND NOT EXISTS (SELECT 1 FROM events AS e WHERE (e.source, e.community, e.parent_comment_ref)
+                                   = (c.source, c.community, c.platform_event_id))""", (*namespace, previous),
+            )
 
     def _bind_observation(self, namespace, observation_key: str | None, event_id: int):
         if observation_key is None:
@@ -404,6 +444,8 @@ class Store:
         }
         for key, value in optional.items():
             fields[key] = previous[key] if previous is not None and value is None else value
+        if event.kind != "reply" and event.parent_comment_ref is None:
+            fields["parent_comment_ref"] = None
         return fields
 
     def _put_context(self, scope: Scope, item: Context):
@@ -588,7 +630,7 @@ class Store:
     def _timeline_selection(since, until, member_key, kind, query, source, community, subscribed_only):
         return (
             """FROM events e JOIN members m USING (source, community, member_key)
-               WHERE (:subscribed = 0 OR m.subscribed = 1) AND e.platform_event_id IS NOT NULL
+               WHERE (:subscribed = 0 OR m.subscribed = 1) AND (e.platform_event_id IS NOT NULL OR e.observation_key GLOB 'profile-card:*')
                    AND e.earliest_utc >= :start
                    AND (:end IS NULL OR
                         (e.earliest_utc < :end AND
@@ -609,7 +651,7 @@ class Store:
                WHERE m.subscribed = 1 AND (
                    e.earliest_utc IS NULL OR
                    (e.earliest_utc < :start AND e.latest_exclusive_utc > :start) OR
-                   (e.platform_event_id IS NULL AND e.earliest_utc >= :start))
+                   (e.platform_event_id IS NULL AND e.observation_key NOT GLOB 'profile-card:*' AND e.earliest_utc >= :start))
                ORDER BY e.id""",
             {"start": utc_text(WINDOW_START)},
         ).fetchall()

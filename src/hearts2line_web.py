@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from hashlib import sha256
+import re
 from html import escape
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,7 +129,7 @@ def check_outcome(latest):
     completed = sum(row[-1] in CHECKED_RESULTS and row[4] == 0 for row in latest.rows)
     if any(row[-1] in LOGIN_RESULTS for row in latest.rows):
         return "login-paused", "登录暂停", completed
-    if latest.state == "complete" and completed == len(LISTS):
+    if latest.state == "complete" and completed == len(LISTS) - sum(row[-1] == RESULTS["not_selected"] for row in latest.rows):
         return "complete", "全部完成", completed
     if completed:
         return "partial", "部分完成", completed
@@ -137,13 +138,13 @@ def check_outcome(latest):
     return "paused", "检查暂停", completed
 
 
-def sync_panel(token, query, job, *, cloud=False, enabled=True):
+def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
     running = job.state == "running"
     disabled = " disabled" if running or not enabled else ""
     target = escape("/sync" + return_target(query)[1:])
     latest = job.latest
     source = "当前时间线" if cloud else "本地历史"
-    activity = "增量检查四个列表" if cloud else "检查首批合格记录"
+    activity = "检查选中的列表" if cloud else "检查首批合格记录"
     progress = (f'<p role="status" data-sync-state="running">正在{activity}，仍可阅读{source}。</p>'
                 if running else "")
     summary = "" if running else '<p>每个列表最多保存一条符合条件的动态。</p>'
@@ -167,19 +168,22 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True):
                    f'<p><strong>上次检查</strong> <time datetime="{ended.isoformat(timespec="seconds")}">'
                    f'{time_label}（UTC+8）</time></p><div class="sync-summary-line">'
                    f'<strong class="check-outcome" data-check-outcome="{outcome}">{label}</strong>'
-                   f'<span>已完成 {completed} / {len(LISTS)} 个列表</span></div>'
+                   f'<span>已完成 {completed} / {len(LISTS) - sum(row[-1] == RESULTS["not_selected"] for row in latest.rows)} 个列表</span></div>'
                    f'<p>{totals}</p></div>')
         if job.summary_write_failed:
             warning = '<p>本次摘要未能写入本机文件。</p>'
         rows = latest.rows or ((None, None, None, None, None, "未取得结果"),) * len(LISTS)
         lines = []
         for (member, kind), (*counts, result) in zip(LISTS, rows):
-            if result == RESULTS["not_checked"]:
+            if result in (RESULTS["not_checked"], RESULTS["not_selected"]):
                 counts = [None] * len(counts)
             columns = "".join(f"<div><dt>{name}</dt><dd>{count if count is not None else '—'}</dd></div>"
                               for name, count in zip(("新增", "编辑", "重复", "跳过", "错误"), counts))
             note = latest.diagnostics[len(lines)] if latest.diagnostics else ""
             detail = f'<p class="sync-diagnostics">{escape(note)}</p>' if note else ""
+            if result == RESULTS["collection_stalled"] and not running:
+                summary += detail
+                detail = ""
             lines.append(f'<li data-sync-list="{member}-{kind}"><strong>{MEMBERS[member]} {KINDS[kind]}</strong>'
                          f'<p class="list-outcome">{escape(result)}</p>{detail}<dl class="sync-counts">{columns}</dl></li>')
         rows_html = (
@@ -187,11 +191,18 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True):
             '<ul class="sync-results" aria-label="上次检查各列表结果">' + "".join(lines) + "</ul></details>"
         )
     poll = '<script defer src="/sync-status.js"></script>' if running and not cloud else ""
+    choices = ""
+    if cloud:
+        boxes = "".join(f'<label><input type="checkbox" name="list" value="{m}:{k}"'
+                        f'{" checked" if (m, k) in selected else ""}{disabled}> {MEMBERS[m]} '
+                        f'{"帖子" if k == "post" else "评论及回复"}</label> '
+                        for m, k in LISTS)
+        choices = f'<fieldset><legend>本次检查</legend>{boxes}</fieldset><script defer src="/check-selection.js"></script>'
     content = f"""
         <form method="post" action="{target}">
           <input type="hidden" name="token" value="{escape(token)}">
           <input type="hidden" name="generation" value="{job.generation}">
-          <button class="primary" type="submit"{disabled}>检查新动态</button>
+          {choices}<button class="primary" type="submit"{disabled}>检查新动态</button>
         </form>
       {progress}{summary}{warning}{rows_html}{poll}"""
     if cloud:
@@ -331,7 +342,11 @@ def event_card(store, row, query, show_date, root_url, *, cloud=False):
              for label, link in store.media_entries(row["id"])
              if (url := checked_url(store, scope, link))}
     links = [official_link(url, label) for url, label in media.items()]
-    if event_url and event_url not in media and event_url not in (root_url, parent_url):
+    if (event_url and row["kind"] == "reply" and row["platform_event_id"]
+            and re.fullmatch(r"[0-9]+-[0-9]+", row["platform_event_id"])
+            and event_url.endswith("/comment/" + str(row["parent_comment_ref"]))):
+        links.append(official_link(event_url + "?anchor=" + row["platform_event_id"], "在 Weverse 查看回复"))
+    elif event_url and event_url not in media and event_url not in (root_url, parent_url):
         links.append(official_link(event_url, "在 Weverse 查看原页"))
     media_only = row["kind"] == "post" and row["body_status"] == "empty" and bool(media)
     body = "" if media_only else f'<div class="artist-copy">{body_html(row, query)}</div>'
@@ -495,8 +510,10 @@ class ReadingHandler(BaseHTTPRequestHandler):
         elif target.path == "/sync/status":
             status = self.server.sync_job.snapshot()
             self.send_content(json.dumps({"running": status.state == "running"}), "application/json")
-        elif target.path in ("/reading.js", "/sync-status.js"):
+        elif target.path in ("/reading.js", "/sync-status.js", "/check-selection.js"):
             name = "hearts2line_web_reading.js" if target.path == "/reading.js" else "hearts2line_web_status.js"
+            if target.path == "/check-selection.js":
+                name = "hearts2line_selection.js"
             script = Path(__file__).with_name(name)
             self.send_content(script.read_bytes(), "text/javascript; charset=utf-8")
         elif target.path == "/reading.css":
@@ -508,11 +525,11 @@ class ReadingHandler(BaseHTTPRequestHandler):
         else:
             self.send_content("未找到此页面。", status=404)
 
-    def form_data(self):
+    def form_data(self, max_fields=2):
         size = int(self.headers.get("Content-Length", "0"))
         if not 0 < size <= FORM_LIMIT:
             raise ValueError("Invalid form size")
-        fields = parse_qs(self.rfile.read(size).decode("utf-8"), max_num_fields=2)
+        fields = parse_qs(self.rfile.read(size).decode("utf-8"), max_num_fields=max_fields)
         if len(fields.get("token", ())) != 1:
             raise ValueError("Missing token")
         if not compare_digest(fields["token"][0].encode(), self.server.token.encode()):

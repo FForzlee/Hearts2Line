@@ -145,7 +145,7 @@ test("rendered login layer is reported as a login gate even with HTTP 200", asyn
     };
     assert.equal(await visibleGate(page), "login_required");
 });
-import { activityUrl, discoverOne, officialActivityUrl, renderedDate, sameComment } from "../src/hearts2line_rendered.mjs";
+import { activityUrl, discoverOne, officialActivityUrl, profileCardRecord, renderedDate, sameComment } from "../src/hearts2line_rendered.mjs";
 
 test("time evidence preserves Singapore day without making up seconds", () => {
     const sample = { label: "12. 04. 19:00", nowYear: 2026, currentDay: "2026-12-05",
@@ -154,6 +154,14 @@ test("time evidence preserves Singapore day without making up seconds", () => {
     assert.equal(renderedDate({ ...sample, label: "12. 6. 10:00" }), null);
     assert.equal(renderedDate({ ...sample, label: "11. 31. 10:00" }), null);
     assert.equal(renderedDate({ ...sample, offsetMinutes: 0 }), null);
+    const dayOnly = { ...sample, label: "2026. 12. 04.", datetime: "2026-12-04T00:00:00+08:00" };
+    assert.deepEqual(renderedDate(dayOnly), { day: "2026-12-04", offset_minutes: 480 });
+    assert.equal(renderedDate({ ...dayOnly, label: "2026. 12. 06." }), null);
+    assert.equal(renderedDate({ ...dayOnly, label: "2026. 02. 29." }), null);
+    const card = profileCardRecord("fixture", { body: "Fictional reply", rootText: "Fictional context" }, dayOnly);
+    assert.equal(card.instant, undefined);
+    assert.equal(card.list_minute, null);
+    assert.match(card.card_key, /^[a-f0-9]{64}$/);
 });
 
 test("shared thread links cannot substitute for an independently verified first-level comment", () => {
@@ -197,7 +205,7 @@ test("rendered automation discovers new routes and distinguishes specific failur
             + '<span class="profile-comment-item-content-_-date">' + day + '</span>'
             + '<span class="profile-comment-item-content-_-text">Fixture comment</span></div>';
         let scenario = "normal";
-        await context.route("https://weverse.io/**", (route) => {
+        await context.route("**/*", (route) => {
             const url = new URL(route.request().url());
             let body = url.pathname === author ? (url.search ? commentList : postList)
                 : url.pathname === post ? article : article + drawer;
@@ -214,6 +222,7 @@ test("rendered automation discovers new routes and distinguishes specific failur
             if (scenario === "empty") body = heading + '<main class="profile-member-id-_-tabpanel"><div class="empty">No posts</div></main>';
             if (scenario === "body" && url.pathname === post) body = article.replace("Fixture post", "");
             if (scenario === "restricted" && url.pathname === post) body = '<h2>Post password</h2>';
+            if (scenario === "missing-detail" && url.pathname === comment) body = article;
             return route.fulfill({ contentType: "text/html;charset=UTF-8", body });
         });
         const page = await context.newPage();
@@ -228,6 +237,37 @@ test("rendered automation discovers new routes and distinguishes specific failur
             assert.equal(child.record.independent_reply_id, "7-555");
             assert.equal(child.record.parent_text, "Fan parent");
         }
+        // Route all browser traffic to fixtures. A direct anchor must require no detail navigation.
+        const {readActivityCard, activityCards} = await import("../src/hearts2line_rendered.mjs");
+        await page.goto(activityUrl(id, "comment"));
+        const cards = activityCards(page, "comment");
+        await cards.first().evaluate((card, path) => {
+            card.innerHTML += '<a href="' + path + '?anchor=7-555">thread</a>'
+                + '<span class="profile-comment-item-parent-_-text">Fan preview</span>';
+        }, comment);
+        const fromCard = await readActivityCard(page, cards.first(), "comment", id, visibleGate, true);
+        assert.equal(fromCard.record.independent_reply_id, "7-555");
+        assert.equal(fromCard.record.parent_text, "Fan preview");
+        assert.equal(fromCard.record.body, "Fixture comment");
+        assert.equal(page.url(), activityUrl(id, "comment"));
+        await cards.first().evaluate(card => {
+            card.querySelector("a").remove();
+            card.onclick = () => {};
+        });
+        const fallback = await readActivityCard(page, cards.first(), "comment", id, visibleGate, true);
+        assert.equal(fallback.record.body, "Fixture comment");
+        assert.match(fallback.record.card_key, /^[a-f0-9]{64}$/);
+        scenario = "missing-detail";
+        await page.goto(activityUrl(id, "comment"));
+        const unresolved = await readActivityCard(page, cards.first(), "comment", id, visibleGate, true);
+        assert.equal(unresolved.record.card_preview, true);
+        assert.equal(unresolved.record.independent_comment_id, undefined);
+        scenario = "normal";
+        await page.goto(activityUrl(id, "comment"));
+        const confirmed = await readActivityCard(page, cards.first(), "comment", id, visibleGate, true);
+        assert.equal(confirmed.record.independent_comment_id, "8-776");
+        assert.equal(confirmed.record.card_key, unresolved.record.card_key);
+        assert.equal(confirmed.record.card_preview, undefined);
         scenario = "body";
         assert.equal((await discoverOne(page, id, "post", navigate, visibleGate)).issue, "body_not_found");
         scenario = "restricted";

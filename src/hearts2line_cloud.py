@@ -4,6 +4,8 @@ import argparse
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
+from time import monotonic
 from hashlib import sha256
 from html import escape
 from http.client import HTTPConnection, HTTPException
@@ -17,15 +19,16 @@ import sqlite3
 from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import webbrowser
 
 from hearts2line_archive import ArchiveError, HOSTS, MANIFEST, load_shards, memory_shards, parse_manifest
-from hearts2line_cloud_sync import (TOKEN_ENV, BranchChanged, GitHubWriter, UploadError, UploadUnconfirmed,
+from hearts2line_cloud_sync import (COLLECTION_STAGES, TOKEN_ENV, BranchChanged, CollectionStalled,
+                                   GitHubWriter, UploadError, UploadUnconfirmed,
                                    apply_round, batch_diagnostics, collect_online, prepare_change)
 from hearts2line_data import Store
 from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
-from hearts2line_web_sync import CheckSummary, SyncStatus, read_summary, write_atomic, write_summary
+from hearts2line_web_sync import LISTS as LIST_ORDER, RESULTS, CheckSummary, SyncStatus, read_summary, write_atomic, write_summary
 
 REPOSITORY = "FForzlee/Hearts2Line"
 BRANCH = "main"
@@ -33,6 +36,21 @@ DEFAULT_PORT = 8766
 CHECK_PORT = 8767
 COMMIT_URL = f"https://api.github.com/repos/{REPOSITORY}/commits/{BRANCH}"
 IDENTITY = sha256(os.path.normcase(str(Path(__file__).resolve())).encode()).hexdigest()
+
+
+def runtime_fingerprint():
+    digest = sha256()
+    for path in sorted(Path(__file__).parent.iterdir()):
+        if path.suffix in (".py", ".mjs", ".js", ".sql", ".css"):
+            digest.update(path.name.encode() + b"\0" + sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+RUNTIME_VERSION = runtime_fingerprint()
+
+
+class OlderService(Exception):
+    pass
 
 
 class CloudError(ValueError):
@@ -54,24 +72,33 @@ class Snapshot:
 
 
 class GitHubArchive:
-    def __init__(self, open_url=None):
-        self.open_url = open_url if open_url is not None else build_opener(NoRedirect()).open
+    def __init__(self, open_url=None, direct_open=None):
+        if open_url is None:
+            open_url = build_opener(NoRedirect()).open
+            direct_open = build_opener(ProxyHandler({}), NoRedirect()).open
+        self.open_url = open_url
+        self.direct_open = direct_open
 
     def read(self, url, label, maximum):
-        request = Request(url, headers={"User-Agent": "Hearts2Line-Reader", "Cache-Control": "no-cache"})
-        try:
-            with self.open_url(request, timeout=12) as response:
-                data = response.read(maximum + 1)
-            if len(data) > maximum:
-                raise CloudError(f"{label}超出预期字节数。")
-            return data
-        except HTTPError as exc:
-            exc.close()
-            raise CloudError(f"GitHub 无法提供{label}（HTTP {exc.code}）。") from None
-        except (URLError, OSError, HTTPException) as exc:
-            reason = getattr(exc, "reason", exc)
-            detail = f"（{reason.errno}）" if isinstance(reason, OSError) and reason.errno else ""
-            raise CloudError(f"连接 GitHub 失败，无法读取{label}{detail}。请检查网络后重试。") from None
+        routes = (self.open_url, self.direct_open) if self.direct_open else (self.open_url,)
+        for attempt, opener in enumerate(routes, start=1):
+            # ProxyHandler mutates Request in place; the direct attempt needs a fresh request.
+            request = Request(url, headers={"User-Agent": "Hearts2Line-Reader", "Cache-Control": "no-cache"})
+            try:
+                with opener(request, timeout=12) as response:
+                    data = response.read(maximum + 1)
+                if len(data) > maximum:
+                    raise CloudError(f"{label}超出预期字节数。")
+                return data
+            except HTTPError as exc:
+                exc.close()
+                raise CloudError(f"GitHub 无法提供{label}（HTTP {exc.code}）。") from None
+            except (URLError, OSError, HTTPException) as exc:
+                if attempt < len(routes):
+                    continue
+                reason = getattr(exc, "reason", exc)
+                detail = f"（{reason.errno}）" if isinstance(reason, OSError) and reason.errno else ""
+                raise CloudError(f"连接 GitHub 失败，无法读取{label}{detail}。请检查网络后重试。") from None
 
     def version(self):
         data = self.read(COMMIT_URL, "main 分支版本", 2 * 1024 * 1024)
@@ -105,8 +132,13 @@ class CloudState:
         self.snapshot = None
         self.error = None
         self.loading = False
+        self.load_failed = False
         self.closed = False
-        self.collector = collector
+        self.collector = partial(collector, progress=self._progress) if collector is collect_online else collector
+        self.selected = LIST_ORDER
+        self.progress_text = ""
+        self.check_started = 0
+        self.progress_at = None
         self.writer = writer
         self.summary_path = summary_path
         self.check = SyncStatus(latest=read_summary(summary_path) if summary_path else None)
@@ -114,6 +146,7 @@ class CloudState:
         self.mark_path = summary_path.with_suffix(".increment.json") if summary_path else None
         self.pending = None
         self.uploading = False
+        self.upload_started = 0
         self.upload_generation = 0
         self.upload_status = ""
         self.upload_error = ""
@@ -154,15 +187,20 @@ class CloudState:
                         previous, self.snapshot = self.snapshot, replacement
                         if previous:
                             previous.store.close()
+                    self.load_failed = problem is not None
                     self.error = problem
                 self.loading = False
 
-    def start_check(self, generation):
+    def start_check(self, generation, selected):
         with self.lock:
             if (self.collector is None or self.closed or self.loading or self.snapshot is None
                     or self.check.state == "running" or generation != self.check.generation
                     or self.pending is not None):
                 return
+            self.selected = selected
+            self.progress_text = "正在启动浏览器并确认会话"
+            self.check_started = monotonic()
+            self.progress_at = self.check_started
             self.check = replace(self.check, generation=generation + 1, state="running")
             self.upload_status = self.upload_error = ""
             try:
@@ -171,6 +209,7 @@ class CloudState:
                 self._finish_check("failed", ())
 
     def _finish_check(self, state, rows, diagnostics=()):
+        self.progress_at = None
         latest = CheckSummary(state, datetime.now(timezone.utc), rows, diagnostics)
         failed = False
         if self.summary_path:
@@ -202,13 +241,52 @@ class CloudState:
                 self.error = "检查位置未能保存，下次会重新核对。"
         self.pending_marks = None
 
+    def _progress_label(self, update):
+        member, kind = update["member"], update["kind"]
+        number = self.selected.index((member, kind)) + 1
+        stage = COLLECTION_STAGES[update["stage"]]
+        label = "帖子" if kind == "post" else "评论及回复"
+        milestone = f" · 已恢复 {update['step']} 批" if update.get("step") else ""
+        return (f"第 {number}/{len(self.selected)} 路 · {member.title()} {label} · "
+                f"已读 {update['count']} 张 · {stage}{milestone}")
+
+    def _progress(self, update):
+        with self.lock:
+            self.progress_text = self._progress_label(update)
+            self.progress_at = monotonic()
+
+    def _finish_stalled(self, stalled):
+        target = stalled.last["member"], stalled.last["kind"]
+        note = (f"连续 {stalled.seconds} 秒未取得采集进展，已停止本次检查。"
+                f"最后步骤为「{self._progress_label(stalled.last)}」。本轮采集结果未入库，原断点已保留。")
+        rows = tuple((0, 0, 0, 0, int(pair == target),
+                      RESULTS["collection_stalled" if pair == target else
+                              "not_checked" if pair in self.selected else "not_selected"])
+                     for pair in LIST_ORDER)
+        self._finish_check("failed", rows, tuple(note if pair == target else "" for pair in LIST_ORDER))
+
+    def progress_status(self):
+        with self.lock:
+            running = self.check.state == "running" or self.uploading
+            now = monotonic()
+            started = self.upload_started if self.uploading else self.check_started
+            elapsed = max(0, int(now - started)) if running else 0
+            stage = "正在写回并确认 GitHub 归档" if self.uploading else self.progress_text
+            text = f"{stage} · 已用 {elapsed // 60} 分 {elapsed % 60} 秒" if running else ""
+            if running and not self.uploading and self.progress_at is not None:
+                text += f" · 距上次进展 {max(0, int(now - self.progress_at))} 秒"
+            return {"running": running, "text": text}
+
     def _check(self, original):
         staged = None
         change = None
         state, rows = "failed", ()
         try:
             heads = self._marks(original.version)
-            report = self.collector(heads)
+            report = self.collector(heads, selected=self.selected)
+            with self.lock:
+                self.progress_text = "正在核对记录并整理归档"
+                self.progress_at = None
             staged = Store(":memory:", HOSTS, check_same_thread=False)
             with self.lock:
                 if self.closed:
@@ -251,12 +329,18 @@ class CloudState:
                 if change is not None:
                     self.pending = change
                     self.uploading = True
+                    self.upload_started = monotonic()
                     self.upload_generation += 1
                     self.upload_status = "pending"
                 elif state != "failed":
                     self.upload_status = "unchanged"
                     self._confirm_marks(original.version)
                 self._finish_check(state, rows, diagnostics)
+        except CollectionStalled as stalled:
+            with self.lock:
+                if not self.closed:
+                    self._finish_stalled(stalled)
+            return
         except Exception:
             # Suppress worker output and exception values, which may include source text.
             with self.lock:
@@ -274,6 +358,7 @@ class CloudState:
             if self.closed or self.pending is None or self.uploading or generation != self.upload_generation:
                 return
             self.uploading = True
+            self.upload_started = monotonic()
             self.upload_generation += 1
             self.upload_status, self.upload_error = "pending", ""
             try:
@@ -288,23 +373,25 @@ class CloudState:
         if reconcile:
             remote = self.source.load(head)
             with closing(remote.store):
-                if remote.manifest_sha256 == manifest_sha and remote.entries == change.entries:
-                    return head
-                if head == original.version and remote.manifest_sha256 != original.manifest_sha256:
-                    raise UploadUnconfirmed("原基准的归档校验值已变化，无法确认远端状态。")
-        if head != original.version:
+                if remote.entries == change.entries:
+                    return head, remote.manifest_sha256
+                if remote.entries != original.entries:
+                    if head == original.version:
+                        raise UploadUnconfirmed("原基准的归档校验值已变化，无法确认远端状态。")
+                    raise BranchChanged("远端分支已前进且归档内容发生变化，本轮待上传内容仍保存在内存中。")
+        elif head != original.version:
             raise BranchChanged("远端分支已前进，当前内存内容仍保留。")
         if self.writer is None:
             raise UploadError("服务端尚未配置 GitHub 写入。")
-        saved = self.writer(original.version, change)
-        if not isinstance(saved, str) or not re.fullmatch(r"[a-f0-9]{40}", saved) or saved == original.version:
+        saved = self.writer(head, change)
+        if not isinstance(saved, str) or not re.fullmatch(r"[a-f0-9]{40}", saved) or saved == head:
             raise UploadUnconfirmed("未取得新提交的有效确认。")
-        return saved
+        return saved, manifest_sha
 
     def _publish(self, original, change, *, reconcile=False):
         manifest_sha = sha256(change.files[MANIFEST]).hexdigest()
         try:
-            saved = self._save_or_confirm(original, change, manifest_sha, reconcile)
+            saved, manifest_sha = self._save_or_confirm(original, change, manifest_sha, reconcile)
         except BranchChanged as exc:
             outcome, detail = "conflict", str(exc)
         except (CloudError, UploadUnconfirmed) as exc:
@@ -372,12 +459,17 @@ class CloudState:
             notice = f'<p role="status">{escape(message)}</p>' if message else ""
             if self.error and snap:
                 notice += '<p>继续显示最近一次验证通过的版本。</p>'
-            label = "重试加载" if self.error else "更新云端版本"
             busy = self.loading or self.uploading or self.check.state == "running"
             blocked = busy or self.pending is not None
             disabled = " disabled" if blocked else ""
             mode = "云端阅读" if self.collector else "云端只读"
-            controls = sync_panel(token, query, self.check, cloud=True, enabled=bool(snap) and not blocked) if self.collector else ""
+            controls = sync_panel(token, query, self.check, cloud=True, enabled=bool(snap) and not blocked,
+                                  selected=self.selected if self.check.state == "running" else LIST_ORDER) if self.collector else ""
+            tracking = self.check.state == "running" or self.uploading
+            if tracking:
+                stage = "正在写回并确认 GitHub 归档" if self.uploading else self.progress_text
+                controls += (f'<p role="status" id="check-progress">{escape(stage)}</p>'
+                             '<script defer src="/sync-status.js"></script>')
             upload = {
                 "pending": "待上传 · 正在确认 GitHub 状态。",
                 "saved": "已保存到 GitHub。",
@@ -397,28 +489,31 @@ class CloudState:
                     <input type="hidden" name="generation" value="{self.upload_generation}">
                     <button class="quiet" type="submit"{' disabled' if self.uploading else ''}>重试上传</button>
                   </form>'''
+            retry_load = f'''              <form method="post" action="{escape(action)}">
+                <input type="hidden" name="token" value="{escape(token)}">
+                <button class="quiet" type="submit"{disabled}>重试加载</button>
+              </form>''' if self.load_failed else ""
             panel = f'''<aside class="sync-panel" aria-label="云端阅读状态">
               <strong>{mode} · GitHub main</strong>{version}{notice}
-              <form method="post" action="{escape(action)}">
-                <input type="hidden" name="token" value="{escape(token)}">
-                <button class="quiet" type="submit"{disabled}>{label}</button>
-              </form>{controls}{upload}{retained}</aside>'''
-            return layout(inner, token, panel, cloud=True, loading=busy, cloud_checks=self.collector is not None,
+{retry_load}{controls}{upload}{retained}</aside>'''
+            return layout(inner, token, panel, cloud=True, loading=self.loading, cloud_checks=self.collector is not None,
                           quit_action="/quit" + return_target(query)[1:])
 
 
 class CloudHandler(ReadingHandler):
     def do_GET(self):
         target = urlsplit(self.path)
-        if target.path in ("/reading.css", "/favicon.ico"):
+        if target.path in ("/reading.css", "/favicon.ico", "/sync-status.js", "/check-selection.js"):
             super().do_GET()
             return
         if not self.valid_host():
             return
         if target.path == "/":
             self.send_content(self.server.state.page(target.query, self.server.token))
+        elif target.path == "/check-progress":
+            self.send_content(json.dumps(self.server.state.progress_status()), "application/json")
         elif target.path == "/__health":
-            info = {"hearts2line_cloud": IDENTITY, "token": self.server.token,
+            info = {"hearts2line_cloud": IDENTITY, "runtime_version": self.server.runtime_version, "token": self.server.token,
                     "checks_enabled": self.server.state.collector is not None, **self.server.state.status()}
             self.send_content(json.dumps(info), "application/json")
         else:
@@ -441,7 +536,7 @@ class CloudHandler(ReadingHandler):
             self.reject_post("请求无效。", 403)
             return
         try:
-            fields = self.form_data()
+            fields = self.form_data(6 if target.path == "/sync" else 2)
             generation = None
             if guarded:
                 raw, = fields.get("generation", ())
@@ -455,7 +550,12 @@ class CloudHandler(ReadingHandler):
         if target.path == "/refresh":
             state.start_refresh()
         elif target.path == "/sync":
-            state.start_check(generation)
+            keys = fields.get("list", [])
+            selected = tuple(pair for pair in LIST_ORDER if ":".join(pair) in keys)
+            if not keys or len(keys) != len(selected):
+                self.send_content("请选择有效的检查列表。", status=400)
+                return
+            state.start_check(generation, selected)
         elif target.path == "/upload-retry":
             state.start_retry(generation)
         self.send_content(b"", status=303, location=return_target(target.query))
@@ -490,6 +590,7 @@ class CloudHandler(ReadingHandler):
 
 
 class CloudServer(ThreadingHTTPServer):
+    runtime_version = RUNTIME_VERSION
     allow_reuse_address = os.name != "nt"
 
     def __init__(self, port, source=None, *, collector=None, writer=None, summary_path=None):
@@ -516,6 +617,8 @@ def reopen(port, checks_enabled=None):
                 return False
             if checks_enabled is not None and state.get("checks_enabled") != checks_enabled:
                 return False
+            if state.get("runtime_version") != RUNTIME_VERSION:
+                raise OlderService()
             http.request("POST", "/refresh", urlencode({"token": state["token"]}),
                          {"Content-Type": "application/x-www-form-urlencoded"})
             response = http.getresponse()
@@ -542,7 +645,12 @@ def main():
         else:
             server = CloudServer(port)
     except OSError:
-        if not reopen(port, args.checks):
+        try:
+            reused = reopen(port, args.checks)
+        except OlderService:
+            print("已有旧版 Hearts2Line 正在运行。请在原网页确认检查和上传结束，点击「退出服务」，再重新启动。")
+            return 1
+        if not reused:
             print("云端阅读端口已被其他服务占用。可通过 HEARTS2LINE_CLOUD_PORT 指定其他端口。")
             return 1
         if not args.no_browser:

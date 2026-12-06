@@ -9,7 +9,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from hearts2line_data import Body, Checkpoint, Context, Event, Page, Publication, Scope, Store, UTC
+from hearts2line_data import Body, Checkpoint, Context, Event, Media, Page, Publication, Scope, Store, UTC
 
 HOST = "weverse.io"
 COMMUNITY = "hearts2hearts"
@@ -62,9 +62,9 @@ def save(store, record, *, cloud=False):
         store.put_member(scope, name, platform_member_id=platform_id)
     checkpoint = Checkpoint(last_success=datetime.now(UTC)) if kind != "reply" else None
     context = ()
-    if event.kind == "reply" and event.platform_event_id and record.get("parent_text"):
+    if event.kind == "reply" and record.get("parent_text"):
         context = (Context("comment", event.parent_comment_ref, event.root_post_ref,
-                           Body("complete", record["parent_text"]), "visible", event.official_url),)
+                           Body("truncated" if record.get("card_preview") else "complete", record["parent_text"]), "visible", event.official_url),)
     elif event.kind == "comment" and record.get("root_preview"):
         context = (Context("post", event.root_post_ref, body=Body("truncated", record["root_preview"]),
                            visibility="visible", official_url=event.official_url.rsplit("/comment/", 1)[0]),)
@@ -82,13 +82,18 @@ def save(store, record, *, cloud=False):
 
 def confirmed_or_pending(store, record, scope, kind, member, platform_id):
     url = record["url"]
-    origin_type, post_id, comment_id = official_route(url)
+    card_key = record.get("card_key")
+    if card_key is not None and (kind != "comment" or not isinstance(card_key, str)
+                                 or not re.fullmatch(r"[a-f0-9]{64}(?:\.[1-9][0-9]*)?", card_key)):
+        raise ValueError("Invalid profile card identity")
+    origin_type, post_id, comment_id = official_route(url) if url or not card_key else (None, None, None)
     if kind == "post" and (origin_type != "artist" or comment_id is not None):
         raise ValueError("Expected an Artist post")
-    if kind != "post" and comment_id is None:
+    if kind != "post" and comment_id is None and not card_key:
         raise ValueError("Expected an official comment page")
 
     observation_key = None
+    media = None
     event_id = post_id if kind == "post" else comment_id
     if kind == "reply":
         key = record.get("review_key")
@@ -109,17 +114,38 @@ def confirmed_or_pending(store, record, scope, kind, member, platform_id):
     else:
         if record.get("author_id") != platform_id:
             raise ValueError("Author evidence does not match the member")
-        reply_id = record.get("independent_reply_id")
-        if kind == "comment" and reply_id is not None:
-            if not isinstance(reply_id, str) or not re.fullmatch(r"[0-9]+-[0-9]+", reply_id) or reply_id == comment_id:
-                raise ValueError("Invalid independent reply identity")
-            kind = "reply"
-            event_id = reply_id
-        elif kind == "comment" and record.get("independent_comment_id") != comment_id:
-            raise ValueError("Missing independent level-one comment identity")
+        if kind == "comment":
+            reply_id = record.get("independent_reply_id")
+            independent_comment_id = record.get("independent_comment_id")
+            if reply_id is not None:
+                if (not isinstance(reply_id, str) or not re.fullmatch(r"[0-9]+-[0-9]+", reply_id)
+                        or not comment_id or reply_id == comment_id or independent_comment_id is not None):
+                    raise ValueError("Invalid independent reply identity")
+                kind, event_id = "reply", reply_id
+            elif independent_comment_id is not None:
+                if not comment_id or independent_comment_id != comment_id:
+                    raise ValueError("Independent level-one comment identity does not match the URL")
+            elif card_key:
+                kind, event_id = "reply", None
+            else:
+                raise ValueError("Missing independent level-one comment identity")
+        if card_key:
+            observation_key = f"profile-card:{member}:{card_key}"
         body = record.get("body")
         locked = kind == "post" and record.get("password_post") is True
-        if not locked and (not isinstance(body, str) or not body.strip()):
+        if "media_kinds" in record:
+            kinds = record["media_kinds"]
+            if (kind != "post" or locked or not isinstance(kinds, list) or not kinds
+                    or any(item not in ("photo", "video") for item in kinds)):
+                raise ValueError("Invalid rendered post media")
+            media = tuple(Media(item, url) for item in dict.fromkeys(kinds))
+        if locked:
+            content = Body()
+        elif body == "" and media:
+            content = Body("empty", "")
+        elif isinstance(body, str) and body.strip():
+            content = Body("truncated" if record.get("card_preview") else "complete", body)
+        else:
             raise ValueError("Missing rendered body")
         day = date.fromisoformat(record["day"])
         offset = record.get("offset_minutes")
@@ -128,14 +154,15 @@ def confirmed_or_pending(store, record, scope, kind, member, platform_id):
             raise ValueError("Missing time zone evidence")
         publication = Publication(instant=instant, observed_date=day, offset_minutes=offset)
         publication.stored_fields()
-        content = Body() if locked else Body("complete", body)
 
     return Event(
         kind, event_id,
         observation_key=observation_key, publication=publication,
         body=content, visibility="restricted" if kind == "post" and record.get("password_post") is True else "visible", official_url=url,
         root_post_ref=None if kind == "post" else post_id,
-        parent_comment_ref=comment_id if kind == "reply" else None,
+        parent_comment_ref=(observation_key if card_key and event_id is None else comment_id) if kind == "reply" else None,
+        media=media,
+        observation_ambiguous=record.get("card_ambiguous") is True,
     )
 
 

@@ -4,7 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from hearts2line_data import Checkpoint, Page, Store, UTC
+from hearts2line_archive import load_shards, memory_shards
+from hearts2line_data import Body, Checkpoint, Context, Event, Page, Publication, Store, UTC
 from hearts2line_sync import (
     HOST, MEMBERS, account_scope, history, official_route, save,
 )
@@ -56,6 +57,104 @@ class SyncPrototypeTests(unittest.TestCase):
             self.assertEqual(reopened.db.execute(
                 "SELECT count(*) FROM members WHERE platform_member_id IS NOT NULL"
             ).fetchone()[0], 2)
+
+    def test_profile_cards_reopen_without_duplicate_and_preserve_parent(self):
+        base = dict(self.fixture()[1], day="2026-12-05", instant="2026-12-05T12:31:00+08:00",
+                    card_preview=True, parent_text="Fan question", independent_comment_id=None)
+        cards = [dict(base, independent_reply_id="9-1"), dict(base, independent_reply_id="9-2"),
+                 dict(base, card_key="f"*64, body="Reply without a child ID"),
+                 dict(base, url=None, card_key="b"*64, body="Card without a link")]
+        with self.store() as store:
+            self.assertEqual([save(store, r, cloud=True)["inserted"] for r in cards], [1]*4)
+        with self.store() as store:
+            self.assertEqual([save(store, r, cloud=True) for r in cards], [dict(inserted=0, updated=0)]*4)
+            rows = store.timeline()
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual(store.context_for(row["id"])["parent"]["body_text"], "Fan question")
+                self.assertIsNotNone(row["published_at_utc"])
+            entries, data = memory_shards(store)
+            with closing(Store(":memory:", {"weverse": HOST})) as restored:
+                load_shards(entries, lambda name, _: data[name], restored)
+                self.assertEqual(len(restored.timeline()), 4)
+                self.assertEqual([save(restored, r, cloud=True) for r in cards], [dict(inserted=0, updated=0)]*4)
+                promoted = dict(cards[-1], url=base["url"], independent_reply_id="9-3")
+                self.assertEqual(save(restored, promoted, cloud=True)["inserted"], 0)
+                self.assertEqual(len(restored.timeline()), 4)
+
+
+    def test_profile_card_upgrades_to_comment_in_place_and_survives_archive(self):
+        comment = dict(self.fixture()[1], card_key="c"*64,
+                       instant="2026-12-05T12:31:00+08:00", day="2026-12-05", root_preview="Original post")
+        preview = dict(comment, url=None, independent_comment_id=None, card_preview=True,
+                       parent_text="Original post")
+
+        def check(store, event_id):
+            self.assertEqual(save(store, comment, cloud=True)["inserted"], 0)
+            self.assertEqual(save(store, comment, cloud=True), dict(inserted=0, updated=0))
+            self.assertEqual(save(store, preview, cloud=True), dict(inserted=0, updated=0))
+            self.assertEqual(store.db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            row, = store.timeline()
+            self.assertEqual((row["id"], row["kind"], row["platform_event_id"], row["official_url"]),
+                             (event_id, "comment", comment["independent_comment_id"], comment["url"]))
+            self.assertIsNone(row["parent_comment_ref"])
+            self.assertEqual(row["body_text"], comment["body"])
+            parent = store.context_for(row["id"])["parent"]
+            self.assertEqual((parent["kind"], parent["body_text"]), ("post", "Original post"))
+
+        with self.store() as store:
+            self.assertEqual(save(store, preview, cloud=True)["inserted"], 1)
+            prior, = store.timeline()
+            self.assertEqual(prior["kind"], "reply")
+            event_id = prior["id"]
+            # Restore both the unresolved observation and the upgraded snapshot.
+            unresolved = memory_shards(store)
+            check(store, event_id)
+            for entries, shards in (unresolved, memory_shards(store)):
+                with closing(Store(":memory:", {"weverse": HOST})) as restored:
+                    load_shards(entries, lambda name, _: shards[name], restored)
+                    check(restored, event_id)
+
+    def test_restore_legacy_card_alias_and_correct_its_parent_without_losing_full_body(self):
+        scope = account_scope("ian")
+        card_key = "d"*64
+        comment = dict(self.fixture()[1], card_key=card_key, day="2026-12-05",
+                       card_preview=True, body="Partial preview", root_preview="Original post")
+        full_body = "Partial preview followed by the complete stored text"
+        prior = Event("reply", observation_key="profile-card:ian:" + "e"*64,
+                      publication=Publication(instant=datetime(2026, 12, 5, 1, tzinfo=UTC)),
+                      body=Body("complete", full_body), official_url=comment["url"],
+                      root_post_ref="1-102", parent_comment_ref="1-103")
+        with closing(Store(":memory:", {"weverse": HOST})) as source:
+            source.put_member(scope, "Ian", platform_member_id=MEMBERS["ian"][1])
+            context = Context("comment", "1-103", "1-102", Body("truncated", "Legacy quote"))
+            source.import_page(scope, Page((prior,), (context,)))
+            original, = source.timeline()
+            source.db.execute("INSERT INTO event_observations VALUES (?, ?, ?, ?)",
+                              (*scope.values[:2], f"profile-card:ian:{card_key}", original["id"]))
+            entries, shards = memory_shards(source)
+        with closing(Store(":memory:", {"weverse": HOST})) as restored:
+            load_shards(entries, lambda name, _: shards[name], restored)
+            self.assertEqual(save(restored, comment, cloud=True), dict(inserted=0, updated=1))
+            self.assertEqual(save(restored, comment, cloud=True), dict(inserted=0, updated=0))
+            row, = restored.timeline()
+            self.assertEqual((row["id"], row["kind"], row["body_text"]), (original["id"], "comment", full_body))
+            self.assertEqual(restored.context_for(row["id"])["parent"]["kind"], "post")
+            self.assertEqual(restored.db.execute("SELECT count(*) FROM event_observations").fetchone()[0], 2)
+
+    def test_occurrence_suffixes_do_not_bind_an_ambiguous_card_to_a_confirmed_reply(self):
+        base = dict(self.fixture()[1], card_key="a"*64, day="2026-12-05",
+                    parent_text="Same parent", independent_comment_id=None, card_preview=True)
+        with self.store() as store:
+            self.assertEqual(save(store, base, cloud=True)["inserted"], 1)
+            self.assertEqual(save(store, dict(base, card_key=base["card_key"] + ".2"), cloud=True)["inserted"], 1)
+            for reply_id in ("7-1", "7-2"):
+                reply = dict(base, independent_reply_id=reply_id)
+                self.assertEqual(save(store, reply, cloud=True)["inserted"], 1)
+                self.assertEqual(save(store, reply, cloud=True)["inserted"], 0)
+            rows = store.timeline(kind="reply")
+            self.assertCountEqual([row["platform_event_id"] for row in rows], [None, None, "7-1", "7-2"])
+            self.assertTrue(all(store.context_for(row["id"])["parent"]["body_text"] == "Same parent" for row in rows))
 
     def test_two_artist_replies_retain_the_same_fan_comment(self):
         from hearts2line_web import timeline_page
@@ -135,6 +234,9 @@ class SyncPrototypeTests(unittest.TestCase):
                 dict(first, offset_minutes=None),
                 dict(first, day="yesterday"),
                 dict(self.fixture()[1], independent_comment_id=None),
+                dict(first, body=""), dict(first, body="", media_kinds=[]),
+                dict(first, body="", media_kinds=["https://fixture.test/asset.jpg"]),
+                dict(self.fixture()[1], body="", media_kinds=["photo"]),
             ):
                 with self.assertRaises(ValueError):
                     save(store, edited)

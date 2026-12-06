@@ -58,7 +58,7 @@ def request(port, path="/", *, form=None, origin=None, method=None):
     body = None
     headers = {}
     if form is not None:
-        body = urlencode(form)
+        body = urlencode(form, doseq=True)
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     if origin:
         headers["Origin"] = origin
@@ -66,6 +66,31 @@ def request(port, path="/", *, form=None, origin=None, method=None):
         http.request(method or ("POST" if form is not None else "GET"), path, body, headers)
         reply = http.getresponse()
         return reply.status, dict(reply.getheaders()), reply.read().decode()
+
+
+class ReadFallbackTests(TestCase):
+    def test_default_then_direct_only_for_connection_errors(self):
+        from unittest.mock import Mock
+        from hearts2line_cloud import CloudError
+        primary = Mock(side_effect=URLError("proxy EOF"))
+        direct = Mock(return_value=BytesIO(json.dumps({"sha": FIRST}).encode()))
+        archive = GitHubArchive(primary, direct)
+        self.assertEqual(archive.version(), FIRST)
+        first, retry = primary.call_args.args[0], direct.call_args.args[0]
+        self.assertIsNot(first, retry)
+        self.assertEqual(first.full_url, retry.full_url)
+        self.assertEqual(first.header_items(), retry.header_items())
+        direct.side_effect = TimeoutError()
+        with self.assertRaises(CloudError):
+            archive.version()
+        self.assertEqual((primary.call_count, direct.call_count), (2, 2))
+        primary.side_effect = HTTPError(COMMIT_URL, 403, "forbidden", {}, None)
+        with self.assertRaisesRegex(CloudError, "HTTP 403"):
+            archive.version()
+        primary.side_effect = None
+        primary.return_value = BytesIO(json.dumps({"sha": SECOND}).encode())
+        self.assertEqual(archive.version(), SECOND)
+        self.assertEqual(direct.call_count, 2)
 
 
 class CloudTests(TestCase):
@@ -115,6 +140,13 @@ class CloudTests(TestCase):
     def refresh(self):
         self.assertTrue(reopen(self.port))
         return self.state()
+
+    def test_old_runtime_is_preserved(self):
+        from hearts2line_cloud import OlderService
+        self.cloud.runtime_version = "old"
+        with self.assertRaises(OlderService):
+            reopen(self.port)
+        self.assertFalse(self.github.calls)
 
     def test_cold_start_and_reading_without_fetching_or_writing(self):
         before = {p: p.read_bytes() for p in self.folder.rglob("*") if p.is_file()}

@@ -6,6 +6,8 @@ from datetime import timedelta
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import runpy
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -231,7 +233,8 @@ class WebSyncTests(unittest.TestCase):
                     "result": "rate_limited" if index == 0 else "not_checked"}
                    for index, (member, kind) in enumerate(LISTS)]
         with patch.dict("os.environ", {"HEARTS2LINE_NODE": "fixture-node",
-                                      "HEARTS2LINE_PROFILE": "fixture-profile"}), patch(
+                                      "HEARTS2LINE_PROFILE": "fixture-profile",
+                                      "HEARTS2LINE_GITHUB_TOKEN": "fictional-marker"}, clear=True), patch(
                 "hearts2line_web_sync.subprocess.run") as process:
             process.return_value.returncode = 2
             process.return_value.stdout = json.dumps({"rows": payload})
@@ -242,6 +245,16 @@ class WebSyncTests(unittest.TestCase):
         self.assertEqual(args[0][0], "fixture-node")
         self.assertEqual(args[0][-4:], ["sync", "--background", "--database", str(self.path)])
         self.assertEqual(kwargs["env"]["HEARTS2LINE_PROFILE"], "fixture-profile")
+        self.assertNotIn("HEARTS2LINE_GITHUB_TOKEN", kwargs["env"])
+
+    def test_login_entrypoint_does_not_forward_the_writeback_token(self):
+        entry = Path(__file__).resolve().parents[1] / "src" / "hearts2line_web_sync.py"
+        settings = {"HEARTS2LINE_NODE": "fixture-node", "hearts2line_github_token": "fictional-marker"}
+        with patch.dict("os.environ", settings, clear=True), patch.object(sys, "argv", [str(entry), "login"]), \
+                patch("subprocess.call", return_value=0) as process, self.assertRaises(SystemExit):
+            runpy.run_path(str(entry), run_name="__main__")
+        self.assertEqual(process.call_args.args[0][-1], "login")
+        self.assertNotIn("HEARTS2LINE_GITHUB_TOKEN", {key.upper() for key in process.call_args.kwargs["env"]})
 
 
 if __name__ == "__main__":

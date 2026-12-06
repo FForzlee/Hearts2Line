@@ -1,4 +1,4 @@
-import { activityCards, readActivityCard } from "./hearts2line_rendered.mjs";
+import { activityCards, activityUrl, listPostMinute, readActivityCard } from "./hearts2line_rendered.mjs";
 import { HARD_PAUSES, openInitial, openNext, snapshot } from "./hearts2line_backfill.mjs";
 
 const start = Date.parse("2026-12-01T00:00:00+08:00");
@@ -117,9 +117,45 @@ export async function runHistory(io, { cards, batch }) {
 export function historyPage(page, member, io, pageBudget, kind = "comment", incremental = false) {
     let hints, pages, ready;
     const rendering = { initial: 0, advances: [] };
-    const reload = async () => {
-        const result = await openInitial(page, member, kind, io);
-        ready = !result.issue;
+    const advance = (next, trigger) => {
+        rendering.advances.push({ from: hints.length, to: next.length, added: next.length - hints.length, trigger });
+        hints = next;
+        pages++;
+    };
+    // Wait on the current navigation first: reopening too early restarts lazy rendering.
+    const loadIncrement = async (restoring) => {
+        const empty = page.locator('[class~="profile-member-id-_-tabpanel"]:visible [class*="empty"]:visible')
+            .filter({ hasText: kind === "post"
+                ? /^(?:没有帖子|暂无帖子|暫無貼文|no posts(?: yet)?|게시(?:글|물)이 없습니다)[。.!]?$/i
+                : /^(?:没有评论|暂无评论|暫無留言|no comments(?: yet)?|댓글이 없습니다)[。.!]?$/i });
+        let sawCard = false;
+        for (let navigation = 0; navigation < 2; navigation++) {
+            const issue = await io.navigate(page, activityUrl(member, kind), true);
+            if (issue === "page_loading" && navigation === 0) {
+                const gate = await io.gate(page, true);
+                if (gate) return { issue: gate };
+                continue;
+            }
+            if (issue) return { issue };
+            for (let tick = 0; tick < 6; tick++) {
+                const gate = await io.gate(page, true);
+                if (gate) return { issue: gate };
+                if (!restoring && await empty.count() && !await activityCards(page, kind).count())
+                    return { end: true };
+                const first = activityCards(page, kind).first();
+                if (!await first.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false)) continue;
+                sawCard = true;
+                const hints = await snapshot(page, kind);
+                if (hints.length) return { hints };
+            }
+            const gate = await io.gate(page, true);
+            if (gate) return { issue: gate };
+        }
+        return { issue: restoring ? "list_restore_failed" : sawCard ? "list_snapshot_empty" : "list_first_timeout" };
+    };
+    const reload = async (restoring = false) => {
+        const result = incremental ? await loadIncrement(restoring) : await openInitial(page, member, kind, io);
+        ready = Boolean(result.hints);
         return result;
     };
     const confirmedEnd = async () => incremental && await page
@@ -129,12 +165,8 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
     return {
         rendering,
         async open() {
+            io.progress?.("open", 0);
             const result = await reload();
-            if (incremental && result.issue === "list_unrecognized") {
-                const empty = page.locator('[class~="profile-member-id-_-tabpanel"] [class*="empty"]:visible')
-                    .filter({ hasText: /没有(?:帖子|评论)|暫無|暂无|no (?:posts|comments)|게시(?:글|물)이 없|댓글이 없/i });
-                if (await empty.count()) return { end: true };
-            }
             hints = result.hints;
             rendering.initial = hints?.length || 0;
             pages = 1;
@@ -142,9 +174,12 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
         },
         async read(index) {
             if (!ready) {
-                let current = await reload();
+                io.progress?.("restore", index);
+                let current = await reload(true);
+                if (!current.issue) io.progress?.("restore", index, 1);
                 for (let loaded = 1; !current.issue && current.hints.length < hints.length && loaded < pages; loaded++) {
                     current = await openNext(page, kind, current.hints, io);
+                    if (!current.issue) io.progress?.("restore", index, loaded + 1);
                 }
                 if (current.issue) return { issue: current.issue, stop: true };
                 if (hints.some((hint, i) => current.hints[i] !== hint)) return { issue: "list_shifted", stop: true };
@@ -156,38 +191,50 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
                 if (hints.some((hint, i) => current[i] !== hint)) return { issue: "list_shifted", stop: true };
                 if (current.length === hints.length && await confirmedEnd()) return { end: true };
                 if (pages >= pageBudget) return { boundary: "page_budget" };
+                io.progress?.("next", index);
                 const next = current.length > hints.length ? { hints: current } : await openNext(page, kind, hints, io);
                 if (next.issue === "no_batch_growth") {
                     return await confirmedEnd() ? { end: true } : { boundary: "tail_unverified" };
                 }
                 if (next.issue) return { issue: next.issue, stop: true };
-                rendering.advances.push({ from: hints.length, to: next.hints.length,
-                    added: next.hints.length - hints.length, trigger: current.length > hints.length ? "already_loaded" : "scroll" });
-                hints = next.hints;
-                pages++;
+                advance(next.hints, current.length > hints.length ? "already_loaded" : "scroll");
             }
             const current = await snapshot(page, kind);
-            if (hints.slice(0, index + 1).some((hint, i) => current[i] !== hint)) {
+            const expected = incremental ? hints : hints.slice(0, index + 1);
+            if (expected.some((hint, i) => current[i] !== hint)) {
                 return { issue: "list_shifted", stop: true };
             }
+            // Remember cards already rendered before opening the detail, so a reload must restore them too.
+            if (incremental && current.length > hints.length && pages < pageBudget) advance(current, "already_loaded");
+            io.progress?.("card", index);
             const before = page.url();
             const card = activityCards(page, kind).nth(index);
+            const postMinute = incremental && kind === "post" ? await listPostMinute(card) : null;
             const pinned = incremental && await card.evaluate(node => {
                 const marker = '[class*="pinned" i], [class*="pin-badge" i], [aria-label*="pinned" i], [title*="置顶"], [data-pinned="true"]';
                 return node.matches(marker) || Boolean(node.querySelector(marker));
             });
             const result = await readActivityCard(page, card, kind, member, io.gate, incremental)
                 .catch(() => ({ issue: "detail_unavailable" }));
+            if (result.record && postMinute !== null) result.record.list_minute = postMinute;
             ready = before === page.url();
             const after = await io.gate(page, true);
-            if (HARD_PAUSES.has(after)) return { issue: after, stop: true };
+            if (HARD_PAUSES.has(after)) return { record: result.record, issue: after, stop: true };
             if (HARD_PAUSES.has(result.issue)) return result;
             if (result.passwordDialog || result.issue === "post_password" || after === "post_password") {
-                // A same-tab dialog can leave the URL unchanged and block the next card.
-                ready = false;
-                if (!result.record?.password_post) return { skipped: "post_password", batchEnd: index + 1 === current.length };
+                // A popup may already be closed; a same-tab modal can often be dismissed in place.
+                if (incremental && ready && after === "post_password") {
+                    await page.keyboard.press("Escape").catch(() => {});
+                    const gate = await io.gate(page, true);
+                    if (HARD_PAUSES.has(gate)) return { record: result.record, issue: gate, stop: true };
+                    ready = !gate && page.url() === before;
+                } else {
+                    ready = incremental && ready && !after;
+                }
+                if (!result.record?.password_post && !result.record?.card_preview) return { skipped: "post_password", batchEnd: index + 1 === current.length };
             }
-            return { ...result, pinned, batchEnd: index + 1 === current.length, ambiguous: incremental && hints.indexOf(hints[index]) !== hints.lastIndexOf(hints[index]) };
+            const ambiguous = result.ambiguous || (incremental && current.indexOf(current[index]) !== current.lastIndexOf(current[index]));
+            return { ...result, pinned, batchEnd: index + 1 === current.length, ambiguous };
         },
     };
 }

@@ -1,7 +1,7 @@
 import { historyPage, runHistory } from "./hearts2line_history.mjs";
 import { scanIncrement } from "./hearts2line_increment.mjs";
 import { runBounded } from "./hearts2line_backfill.mjs";
-import { discoverOne, listReadIssue } from "./hearts2line_rendered.mjs";
+import { activityUrl, discoverOne, listReadIssue } from "./hearts2line_rendered.mjs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
@@ -209,10 +209,10 @@ function listenForRateLimit(page) {
     });
 }
 
-async function initialActivityState(page, url, open) {
+async function initialActivityState(page, url, open, kind = "post") {
     const issue = await open(page, url, true);
     if (issue) return issue;
-    const cards = '[class~="profile-content-post-list-_-item"]:visible';
+    const cards = kind === "post" ? '[class~="profile-content-post-list-_-item"]:visible' : '[class~="profile-comment-item-_-wrap"]:visible';
     await page.waitForSelector(cards + ', [class*="LoginRequiredLayerView"]:visible',
         { timeout: 7000 }).catch(() => {});
     const gate = await visibleGate(page, true);
@@ -225,17 +225,20 @@ export async function ensureSession(page, reader, open = navigate) {
     return initialActivityState(page, sessionUrl, open);
 }
 export async function runRound(page, reader, database, {
-    checkSession = ensureSession,
+    checkSession = (tab, reader, target) => initialActivityState(tab, activityUrl(target.id, target.kind), navigate, target.kind),
     discover = discoverOne,
     save = (record) => bridge(["save", "--database", database], record),
     recordPauses = true,
     probeFirstList = false,
+    selected = TARGETS.map(t => t.member + ":" + t.kind),
     interrupt = () => null,
 } = {}) {
     const rows = [];
     loginEvidence.delete(sessionKey(page));
-    const initialIssue = await checkSession(page, reader);
-    // The preflight probes Ian posts only. A missing list says nothing about the other three.
+    const first = TARGETS.find(t => selected.includes(t.member + ":" + t.kind));
+    if (!first) throw new Error("Empty selection");
+    const initialIssue = await checkSession(page, reader, first);
+    // A missing first list says nothing about the remaining selected targets.
     const firstListOnly = initialIssue === "list_unrecognized" || initialIssue === "page_loading";
     let globalPause = firstListOnly ? null : initialIssue;
     let stopped = false;
@@ -243,11 +246,15 @@ export async function runRound(page, reader, database, {
         const row = { member, kind, found: 0, inserted: 0, duplicate: 0, updated: 0, paused: 0,
             errors: 0, scanned: 0, skipped: 0, restricted: 0 };
         rows.push(row);
+        if (!selected.includes(member + ":" + kind)) {
+            row.result = "not_selected";
+            continue;
+        }
         if (stopped) {
             row.result = "not_checked";
             continue;
         }
-        const beforeRead = interrupt() || globalPause || (rows.length === 1 && firstListOnly && !probeFirstList ? initialIssue : null);
+        const beforeRead = interrupt() || globalPause || (id === first.id && kind === first.kind && firstListOnly && !probeFirstList ? initialIssue : null);
         const outcome = beforeRead ? { issue: beforeRead } : await discover(
             page, id, kind, navigate, visibleGate,
         ).catch(() => ({ issue: "body_not_found" }));
@@ -435,9 +442,24 @@ async function main() {
     }
     if (!background && !inspect) await mkdir(data, { recursive: true });
     const reader = !background && stdin.isTTY ? createInterface({ input: stdin, output: stdout }) : null;
-    let context, page;
+    const control = cloud && process.env.HEARTS2LINE_MANAGED_WORKER === "1"
+        ? createInterface({ input: stdin, crlfDelay: Infinity }) : null;
+    let context, page, closingSession;
+    let cancelled = false, finished = false;
+    const close = () => closingSession ??= closeSession(context, page);
     try {
+        if (control) {
+            const commands = control[Symbol.asyncIterator]();
+            if ((await commands.next()).value !== "start") return 1;
+            // The parent closes its pipe when the watchdog stops the round.
+            void commands.next().then(() => {
+                if (finished) return;
+                cancelled = true;
+                if (context) void close().catch(() => {});
+            }).catch(() => {});
+        }
         context = await persistent(profile, background ? "background" : mode);
+        if (cancelled) return 1;
         page = await sessionPage(context);
         if (mode === "login" || inspect) {
             if (!reader) throw new Error("请使用交互式终端。");
@@ -465,11 +487,18 @@ async function main() {
             const marks = JSON.parse(process.env.HEARTS2LINE_CHECKPOINTS || "{}");
             const batches = [];
             const records = [];
+            const selected = JSON.parse(process.env.HEARTS2LINE_SELECTED || "null") ?? undefined;
+            const reportProgress = (member, kind, stage, count, step = 0) =>
+                console.log(JSON.stringify({ progress: { member, kind, stage, count, step } }));
+            const first = TARGETS.find(({ member, kind }) => !selected || selected.includes(member + ":" + kind));
+            if (first) reportProgress(first.member, first.kind, "preflight", 0);
             const round = await collectRound(page, {
+                selected,
                 probeFirstList: true,
                 async discover(page, id, kind, navigate, gate) {
                     const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
-                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate }, 20, kind, true),
+                    const progress = (stage, count, step) => reportProgress(member, kind, stage, count, step);
+                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate, progress }, 20, kind, true),
                         kind, marks[member + ":" + kind]);
                     records.push(...batch.records.map(record => ({ ...record, member, kind })));
                     batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length,
@@ -478,6 +507,7 @@ async function main() {
                 },
                 interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
             });
+            if (cancelled) return 1;
             console.log(JSON.stringify({ ...round, records, batches }));
             return round.rows.some(row => row.paused > 0) ? 2 : 0;
         }
@@ -495,8 +525,13 @@ async function main() {
         }
         return paused ? 2 : 0;
     } finally {
+        finished = true;
+        if (control) {
+            control.close();
+            stdin.pause();
+        }
         reader?.close();
-        if (context) await closeSession(context, page);
+        if (context) await close();
     }
 }
 

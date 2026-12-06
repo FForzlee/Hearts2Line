@@ -88,3 +88,16 @@ test("cloud collector returns only completed records and preserves pause and unc
     assert.deepEqual(result.records, [{ member: "ian", kind: "post", ...record }]);
     assert.deepEqual(result.rows.map(row => row.result), ["duplicate", "login_required", "not_checked", "not_checked"]);
 });
+
+test("only selected lists participate in preflight and collection", async () => {
+    for (const selected of [["stella:comment"], ["ian:comment","stella:post"]]) {
+        const probes = [], visits = [];
+        const rows = await runRound({}, null, null, { selected,
+            checkSession: async (_, reader, t) => { probes.push(t.member + ":" + t.kind); },
+            discover: async (_, id, kind) => { visits.push(kind); return {empty:true}; },
+        });
+        assert.deepEqual(probes, selected.slice(0,1));
+        assert.deepEqual(visits, selected.map(key => key.split(":")[1]));
+        assert.deepEqual(rows.filter(r=>r.result !== "not_selected").map(r=>r.member+":"+r.kind),selected);
+    }
+});

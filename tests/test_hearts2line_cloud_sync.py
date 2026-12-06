@@ -2,28 +2,34 @@
 
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+from queue import Empty
+from shutil import which
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from urllib.error import URLError
 
 from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, memory_shards
 from hearts2line_cloud import BRANCH, COMMIT_URL, REPOSITORY, CloudServer, GitHubArchive, reopen
-from hearts2line_cloud_sync import TOKEN_ENV, GitHubWriter, collect_online
+from hearts2line_cloud_sync import COLLECTION_IDLE_SECONDS, TOKEN_ENV, GitHubWriter, collect_online
 from hearts2line_data import Body, Event as Activity, Page, Store
 from hearts2line_sync import MEMBERS, account_scope, save
 from hearts2line_web_sync import LISTS, read_summary, write_summary, CheckSummary
+from hearts2line_worker import collection_worker
 from tests import test_hearts2line_cloud as reading_tests
 from tests.test_hearts2line_cloud import FIRST, SECOND, request
 
@@ -59,6 +65,121 @@ def round_report(records=(), pause_at=None):
                 row["login_evidence"] = "http_401"
         rows.append(row)
     return {"rows": rows, "records": list(records)}
+
+
+class ScriptedWorker:
+    """A fictional child pipe with delays measured by the watchdog's clock."""
+
+    def __init__(self, frames, status=0):
+        self.frames = iter(frames)
+        self.status = status
+        self.now = 0
+        self.closed = False
+
+    def clock(self):
+        return self.now
+
+    def wait(self, *, timeout):
+        return self.status
+
+    def receive(self, *, timeout):
+        delay, message = next(self.frames)
+        self.now += min(delay, timeout)
+        if delay >= timeout:
+            raise Empty
+        return None if message is None else json.dumps(message)
+
+    @contextmanager
+    def start(self, command, environment):
+        self.command, self.environment = command, environment
+        try:
+            yield self, self.receive
+        finally:
+            self.closed = True
+
+
+def worker_progress(member, kind, stage, count, step=0):
+    return {"progress": dict(member=member, kind=kind, stage=stage, count=count, step=step)}
+
+
+class WorkerOwnershipTests(TestCase):
+    @skipUnless(which("node"), "Node is needed for the worker handshake fixture")
+    def test_managed_node_worker_starts_and_exits_with_a_fictional_browser(self):
+        fixture = """
+let address = "about:blank";
+const page = {
+    context: () => context,
+    url: () => address,
+    isClosed: () => false,
+    on() {},
+    async goto(url) { address = url; return { status: () => 200 }; },
+    locator() { return { allTextContents: async () => ["Please sign in"], count: async () => 0 }; },
+};
+const context = { route: async () => {}, on() {}, pages: () => [page], close: async () => {} };
+exports.chromium = { launchPersistentContext: async () => context };
+"""
+        with TemporaryDirectory() as directory:
+            script = Path(directory, "fictional-playwright.cjs")
+            script.write_text(fixture, encoding="utf-8")
+            settings = {"HEARTS2LINE_PLAYWRIGHT": str(script), "HEARTS2LINE_HOME": directory,
+                        "HEARTS2LINE_PROFILE": str(Path(directory, "unused-fixture-profile"))}
+            with patch.dict(os.environ, settings):
+                updates = []
+                report = collect_online(progress=updates.append, idle_timeout=8)
+        self.assertEqual(report["rows"][0]["result"], "login_required")
+        self.assertEqual([update["stage"] for update in updates], ["preflight", "closing"])
+
+    def test_worker_gets_start_and_eof_can_stop_it_gracefully(self):
+        source = """
+import sys
+assert sys.stdin.readline().strip() == "start"
+print("ready", flush=True)
+assert sys.stdin.read() == ""
+sys.exit(17)
+"""
+        environment = {key: os.environ[key] for key in os.environ if key.upper() != TOKEN_ENV}
+        with collection_worker([sys.executable, "-B", "-c", source], environment) as (child, receive):
+            self.assertEqual(receive(timeout=5).strip(), "ready")
+        self.assertEqual(child.returncode, 17)
+
+    @skipUnless(os.name == "nt", "Windows job owns the production browser tree")
+    def test_stopped_job_terminates_its_descendant_and_leaves_other_worker_alone(self):
+        import ctypes
+        from ctypes import wintypes
+
+        source = """
+import subprocess
+import sys
+import time
+assert sys.stdin.readline().strip() == "start"
+child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                         stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        environment = {key: os.environ[key] for key in os.environ if key.upper() != TOKEN_ENV}
+        with subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+                              env=environment, stdin=subprocess.PIPE,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as independent:
+            try:
+                with collection_worker([sys.executable, "-B", "-c", source], environment, grace=.1) as (child, receive):
+                    pid = int(receive(timeout=5))
+                    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                    self.assertTrue(handle)
+                    self.addCleanup(kernel.CloseHandle, handle)
+                    self.assertEqual(kernel.WaitForSingleObject(handle, 0), 258)
+                self.assertIsNotNone(child.returncode)
+                self.assertEqual(kernel.WaitForSingleObject(handle, 5000), 0)
+                self.assertIsNone(independent.poll())
+            finally:
+                independent.stdin.close()
+                independent.wait(timeout=5)
 
 
 class MockRemote:
@@ -145,7 +266,8 @@ class CloudSyncTests(TestCase):
         self.port = self.cloud.server_port
         self.serve(self.cloud)
 
-    def collect(self, heads):
+    def collect(self, heads, selected):
+        self.last_selection = selected
         self.last_heads = dict(heads)
         self.rounds += 1
         if self.before_return:
@@ -155,7 +277,7 @@ class CloudSyncTests(TestCase):
     def post(self, generation=None, *, token=None, origin=None):
         if generation is None:
             generation = self.cloud.state.check.generation
-        form = dict(token=self.cloud.token if token is None else token, generation=generation)
+        form = dict(token=self.cloud.token if token is None else token, generation=generation, list=["ian:post","ian:comment","stella:post","stella:comment"])
         return request(self.port, "/sync", form=form, origin=origin or "http://" + self.cloud.host)[0]
 
     def retry(self, generation=None):
@@ -222,6 +344,9 @@ class CloudSyncTests(TestCase):
 
     def test_incremental_partial_upload_retry_and_reopen(self):
         self.refresh()
+        old_heads = {"ian:post": "post:1-91", "ian:comment": "reply:0-80001"}
+        self.cloud.state.pending_marks = old_heads.copy()
+        self.cloud.state._confirm_marks(FIRST)
         posts = [dict(record("ian", "post"), url=f"https://weverse.io/hearts2hearts/artist/1-{90+i}")
                  for i in range(5)]
         reply = record("ian", "comment", parent=PARENT_BODY)
@@ -232,21 +357,24 @@ class CloudSyncTests(TestCase):
             self.report["batches"].append(dict(member=row["member"], kind=row["kind"],
                 head=["post:1-90", "reply:0-80002", None, None][i],
                 reason=["date_boundary", "incomplete", "confirmed_end", "confirmed_end"][i],
+                stop=["date_boundary", "page_budget", "confirmed_end", "confirmed_end"][i],
                 count=[5, 1, 0, 0][i]))
         self.remote.failure = True
         self.post()
         self.assertTrue(self.done()["pending"])
-        self.assertFalse(self.cloud.state.mark_path.exists())
+        self.assertEqual(self.last_heads, old_heads)
+        self.assertEqual(self.cloud.state._marks(FIRST), old_heads)
         self.remote.failure = False
         self.retry()
         self.assertEqual(self.done()["upload_status"], "saved")
         self.assertEqual(len(self.remote.commits), 1)
-        expected = {"ian:post": "post:1-90"}
+        expected = {"ian:post": "post:1-90", "ian:comment": "reply:0-80001"}
         self.assertEqual(self.cloud.state._marks(SECOND), expected)
         with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
             self.assertEqual(fresh.state._marks(SECOND), expected)
             self.assertEqual(fresh.state._marks(FIRST), {})
             self.assertEqual(fresh.state.check.latest.rows[1][-1], "覆盖未完成")
+            self.assertIn("达到批次上限", fresh.state.check.latest.diagnostics[1])
         with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as reopened:
             reopened.state._refresh(None)
             reopened.state._check(reopened.state.snapshot)
@@ -365,6 +493,39 @@ class CloudSyncTests(TestCase):
         self.assertEqual(self.remote.attempts[0]["expectedHeadOid"], FIRST)
         self.assert_pending_refresh_blocked("上传冲突")
 
+    def test_retry_reuses_pending_archive_difference_after_code_only_commit(self):
+        self.remote.failure = True
+        self.assertEqual(self.start_post_check()["upload_status"], "failed")
+        original_attempt, = self.remote.attempts
+        self.remote.advance()
+        self.remote.failure = False
+        start = len(self.remote.reads)
+        self.assertEqual(self.retry(), 303)
+        state = self.done()
+        self.assert_pinned_retry_reads(start, RACE)
+        self.assertEqual((state["version"], state["upload_status"], state["pending"]), (SECOND, "saved", False))
+        self.assertEqual(self.remote.commits, [dict(original_attempt, expectedHeadOid=RACE)])
+        self.assertEqual((self.rounds, len(self.remote.attempts)), (1, 2))
+
+    def test_retry_when_branch_moves_again_keeps_pending_without_second_write(self):
+        self.remote.failure = True
+        self.start_post_check()
+        self.remote.advance()
+        self.remote.failure = False
+        self.remote.race = True
+        raced = "5" * 40
+        def advance_again():
+            self.remote.versions[raced] = self.remote.versions[RACE].copy()
+            self.remote.version = raced
+        self.remote.advance = advance_again
+        self.assertEqual(self.retry(), 303)
+        state = self.done()
+        self.assertEqual((state["upload_status"], state["pending"]), ("conflict", True))
+        self.assertEqual([call["expectedHeadOid"] for call in self.remote.attempts], [FIRST, RACE])
+        self.assertEqual(self.remote.versions[raced], self.remote.versions[FIRST])
+        self.assertFalse(self.remote.commits)
+        self.assertEqual(self.rounds, 1)
+
     def assert_pending_refresh_blocked(self, outcome):
         before = len(self.remote.reads)
         self.assertTrue(reopen(self.port, True))
@@ -377,15 +538,116 @@ class CloudSyncTests(TestCase):
         self.assertIn("虚构 ian 新帖子", page)
         self.assertNotIn("已保存到 GitHub", page)
 
+    def test_manual_check_reports_progress_to_reader_without_another_collection(self):
+        self.refresh()
+        entered, resume = Event(), Event()
+        def wait_at_card():
+            self.cloud.state._progress(dict(member="stella", kind="comment", stage="card", count=17))
+            entered.set()
+            resume.wait(5)
+        self.before_return = wait_at_card
+        self.assertEqual(self.post(), 303)
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertIn('id="check-progress"', request(self.port)[2])
+            for _ in range(2):
+                status = json.loads(request(self.port, "/check-progress")[2])
+                self.assertTrue(status["running"])
+                self.assertIn("第 4/4 路 · Stella 评论及回复 · 已读 17 张", status["text"])
+            self.assertEqual(self.rounds, 1)
+        finally:
+            resume.set()
+        self.done()
+        self.assertFalse(json.loads(request(self.port, "/check-progress")[2])["running"])
+
+    def test_selected_check_preserves_other_heads(self):
+        self.refresh()
+        form = dict(token=self.cloud.token, generation=0)
+        origin = "http://" + self.cloud.host
+        self.assertEqual(request(self.port, "/sync", form=form, origin=origin)[0], 400)
+        self.assertEqual(self.rounds, 0)
+        self.cloud.state.pending_marks = {"ian:post": "post:1-11"}
+        self.cloud.state._confirm_marks(FIRST)
+        self.report = round_report()
+        for row in self.report["rows"][:-1]:
+            row["result"] = "not_selected"
+        self.report["batches"] = [dict(member="stella", kind="comment", count=0, head="reply:2-22", reason="checkpoint", stop="checkpoint")]
+        self.assertEqual(request(self.port, "/sync", form=dict(form, list="stella:comment"), origin=origin)[0], 303)
+        self.done()
+        self.assertEqual(self.last_selection, (("stella","comment"),))
+        self.assertEqual(self.cloud.state._marks(FIRST), {"ian:post":"post:1-11", "stella:comment":"reply:2-22"})
+        page = request(self.port)[2]
+        self.assertIn("已完成 1 / 1", page)
+        self.assertIn("本次未选择", page)
+        self.assertNotIn("重试加载", page)
+        self.assertEqual(self.remote.commits, [])
+
     def test_worker_pipe_has_no_database_or_github_credential(self):
-        from types import SimpleNamespace
-        with patch.dict(os.environ, {TOKEN_ENV: FAKE_KEY}), patch("hearts2line_cloud_sync.subprocess.run") as run:
-            run.return_value = SimpleNamespace(returncode=2, stdout=json.dumps(round_report(pause_at=0)))
-            self.assertEqual(collect_online()["rows"][0]["result"], "login_required")
-            args, options = run.call_args
-            self.assertEqual(args[0][-2:], ["sync", "--cloud"])
-            self.assertNotIn("--database", args[0])
-            self.assertNotIn(TOKEN_ENV, options["env"])
+        update = worker_progress("ian", "comment", "restore", 12)
+        worker = ScriptedWorker([(1, update), (1, dict(round_report(pause_at=0), batches=[])), (0, None)], status=2)
+        updates = []
+        with patch.dict(os.environ, {TOKEN_ENV: FAKE_KEY, "HEARTS2LINE_NODE": "fixture-node"}, clear=True):
+            report = collect_online(progress=updates.append, worker=worker.start, clock=worker.clock)
+        self.assertEqual(report["rows"][0]["result"], "login_required")
+        self.assertEqual(updates[0], update["progress"])
+        self.assertEqual(updates[1]["stage"], "closing")
+        self.assertEqual(worker.command[-2:], ["sync", "--cloud"])
+        self.assertNotIn("--database", worker.command)
+        self.assertNotIn(TOKEN_ENV, worker.environment)
+
+    def test_slow_worker_keeps_running_while_cards_and_restore_batches_advance(self):
+        updates = []
+        report = dict(round_report(), batches=[])
+        worker = ScriptedWorker([
+            (95, worker_progress("ian", "post", "open", 0)),
+            (95, worker_progress("ian", "post", "card", 0)),
+            (95, worker_progress("ian", "post", "restore", 1)),
+            (95, worker_progress("ian", "post", "restore", 1, 1)),
+            (95, worker_progress("ian", "post", "restore", 1, 2)),
+            (95, worker_progress("ian", "post", "card", 1)),
+            (95, report), (1, None),
+        ])
+        with patch.dict(os.environ, {"HEARTS2LINE_NODE": "fixture-node"}, clear=True):
+            self.assertEqual(collect_online(progress=updates.append, worker=worker.start, clock=worker.clock), report)
+        self.assertGreater(worker.now, COLLECTION_IDLE_SECONDS * 5)
+        self.assertTrue(worker.closed)
+        self.assertEqual([(u["stage"], u.get("step")) for u in updates[-4:]],
+                         [("restore", 1), ("restore", 2), ("card", 0), ("closing", 0)])
+
+    def test_stalled_worker_restores_check_control_and_never_advances_marks(self):
+        self.refresh()
+        old = {"ian:comment": "comment:1-11"}
+        self.cloud.state.pending_marks = old.copy()
+        self.cloud.state._confirm_marks(FIRST)
+        marks = self.cloud.state.mark_path.read_bytes()
+        same = worker_progress("ian", "comment", "restore", 4, 2)
+        worker = ScriptedWorker([
+            (1, same), (40, same),
+            (40, worker_progress("ian", "comment", "restore", 4, 1)),
+            (40, same), (1, dict(round_report((record("ian", "post"),)), batches=[])), (0, None),
+        ])
+        self.cloud.state.collector = partial(collect_online, worker=worker.start, clock=worker.clock,
+                                             progress=self.cloud.state._progress)
+        with patch.dict(os.environ, {"HEARTS2LINE_NODE": "fixture-node"}, clear=True):
+            self.assertEqual(self.post(), 303)
+            state = self.done()
+        self.assertTrue(worker.closed)
+        self.assertEqual(worker.now, 1 + COLLECTION_IDLE_SECONDS)
+        self.assertFalse(state["pending"])
+        self.assertEqual(state["version"], FIRST)
+        self.assertEqual(self.cloud.state.mark_path.read_bytes(), marks)
+        self.assertEqual(self.remote.attempts, [])
+        page = request(self.port)[2]
+        self.assertIn("连续 120 秒未取得采集进展", page)
+        self.assertIn("Ian 评论及回复 · 已读 4 张 · 正在返回列表并恢复阅读位置 · 已恢复 2 批", page)
+        self.assertIn("已完成 0 / 4 个列表", page)
+        self.assertIn('type="submit">检查新动态', page)
+        self.assertFalse(json.loads(request(self.port, "/check-progress")[2])["running"])
+        self.cloud.state.collector = self.collect
+        self.assertEqual(self.post(), 303)
+        self.assertFalse(self.done()["pending"])
+        self.assertEqual(self.last_heads, old)
+        self.assertEqual(self.cloud.state.check.latest.state, "complete")
 
     def test_cloud_summary_is_separate_and_available_on_reopen(self):
         legacy = self.folder / "timeline.sqlite.last-check.json"
@@ -437,12 +699,13 @@ class CloudSyncTests(TestCase):
         state = self.start_post_check()
         self.assertEqual((state["version"], state["upload_status"], self.remote.version), (FIRST, "unconfirmed", SECOND))
         self.assert_pending_refresh_blocked("未收到 GitHub 写入回执")
+        self.remote.advance()
         start = len(self.remote.reads)
         self.assertEqual(self.retry(), 303)
         state = self.done()
-        self.assert_pinned_retry_reads(start, SECOND)
-        self.assertEqual((state["version"], state["upload_status"], state["pending"]), (SECOND, "saved", False))
-        self.assertEqual(state["manifest_sha256"], sha256(self.remote.versions[SECOND][MANIFEST]).hexdigest())
+        self.assert_pinned_retry_reads(start, RACE)
+        self.assertEqual((state["version"], state["upload_status"], state["pending"]), (RACE, "saved", False))
+        self.assertEqual(state["manifest_sha256"], sha256(self.remote.versions[RACE][MANIFEST]).hexdigest())
         self.assertIn("已保存到 GitHub", request(self.port)[2])
         self.assertEqual((self.rounds, len(self.remote.attempts), len(self.remote.commits)), (1, 1, 1))
 
@@ -502,6 +765,12 @@ class CloudSyncTests(TestCase):
         self.assertTrue(entered.wait(5))
         self.assertIn("虚构 ian 新帖子", request(self.port)[2])
         self.assertIn('type="submit" disabled>重试上传', request(self.port)[2])
+        with patch("hearts2line_cloud.monotonic", return_value=self.cloud.state.upload_started + COLLECTION_IDLE_SECONDS + 1):
+            status = json.loads(request(self.port, "/check-progress")[2])
+        self.assertTrue(status["running"])
+        self.assertIn("正在写回并确认 GitHub 归档", status["text"])
+        self.assertNotIn("距上次进展", status["text"])
+        self.assertTrue(self.cloud.state.status()["pending"])
         self.assertEqual(request(self.port, "/quit", form={"token": self.cloud.token})[0], 409)
         resume.set()
         self.assertEqual(self.done()["upload_status"], "saved")

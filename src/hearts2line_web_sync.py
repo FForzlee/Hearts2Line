@@ -15,6 +15,7 @@ from hearts2line_data import SINGAPORE
 
 
 LISTS = (("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment"))
+TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
 RESULTS = {
     "checkpoint": "已查到上次位置", "date_boundary": "已覆盖至 12 月 4 日",
     "confirmed_end": "已查至列表末尾", "incomplete": "覆盖未完成",
@@ -27,7 +28,11 @@ RESULTS = {
     "page_mismatch": "页面地址未确认",
     "author_mismatch": "作者未确认", "body_not_found": "正文定位失败",
     "date_unverified": "发布时间未确认", "list_unrecognized": "列表未能识别",
-    "local_write_failed": "无法写入本地数据库", "not_checked": "本轮未检查",
+    "list_restore_failed": "返回成员列表后仍未恢复卡片",
+    "list_first_timeout": "两次打开列表均未等到首张卡片",
+    "list_snapshot_empty": "首张卡片出现后列表快照为空",
+    "collection_stalled": "采集无进展",
+    "local_write_failed": "无法写入本地数据库", "not_checked": "本轮未检查", "not_selected": "本次未选择",
 }
 LOGIN_EVIDENCE = {
     "http_401": "官方页面返回 HTTP 401",
@@ -67,7 +72,8 @@ def browser_command(*arguments):
     node = os.environ.get("HEARTS2LINE_NODE") or (str(bundled_node) if bundled_node.is_file() else which("node"))
     if not node:
         raise FileNotFoundError("找不到可运行的 Node.js")
-    environment = dict(os.environ, HEARTS2LINE_PYTHON=sys.executable)
+    environment = {key: os.environ[key] for key in os.environ if key.upper() != TOKEN_ENV}
+    environment["HEARTS2LINE_PYTHON"] = sys.executable
     if bundled_playwright.is_dir():
         environment.setdefault("HEARTS2LINE_PLAYWRIGHT", str(bundled_playwright))
     entry = Path(__file__).with_name("hearts2line_sync.mjs")

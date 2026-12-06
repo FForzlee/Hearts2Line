@@ -19,7 +19,7 @@ test("UTC+8 bootstrap includes every Dec 4 item and ignores a pinned old entry",
     }
     const second = await read([post(10,"06"),...rows],"post:1-8");
     assert.equal(second.reason,"checkpoint");
-    assert.equal(second.records.length,2);
+    assert.deepEqual(second.records, [post(10,"06"), ...rows.slice(1,4)].map(r => r.record));
 });
 
 test("same parent replies are identified separately and the overlap is reread for edits", async () => {
@@ -30,7 +30,32 @@ test("same parent replies are identified separately and the overlap is reread fo
         return r;
     });
     const result = await read(rows,"reply:1-10","comment");
-    assert.deepEqual(result.records,rows.slice(0,2).map(r=>r.record));
+    assert.deepEqual(result.records,rows.map(r=>r.record));
+});
+
+test("an overlap in the middle or at the end stops only after the loaded batch", async () => {
+    const a = post(10,"05"), checkpoint = post(9,"05"), b = post(11,"05");
+    for (const batch of [[a, checkpoint, b], [a, b, checkpoint]]) {
+        const result = await read([...batch.slice(0, 2), {...batch[2], batchEnd:true},
+            {boundary:"page_budget"}], "post:1-9");
+        assert.deepEqual(result.records, batch.map(row => row.record));
+        assert.equal(result.reason, "checkpoint");
+        assert.equal(result.stop, "checkpoint");
+        assert.equal(result.head, "post:1-10");
+    }
+});
+
+test("later same-day activity exposes disorder after a checkpoint and scanning reaches the limit", async () => {
+    const timed = (id, time, batchEnd = false) => ({
+        record: {...post(id,"05").record, instant:"2026-12-05T" + time + ":00+08:00"}, batchEnd,
+    });
+    const rows = [timed(10,"12:00"), timed(9,"11:00"), timed(11,"11:30",true),
+        timed(8,"10:00",true), {boundary:"page_budget"}];
+    rows[2].record = {...post(11,"05").record, list_minute: 11 * 60 + 30};
+    const result = await read(rows, "post:1-9");
+    assert.deepEqual(result.records, rows.slice(0, 4).map(row => row.record));
+    assert.equal(result.reason, "incomplete");
+    assert.equal(result.stop, "page_budget");
 });
 
 test("uncertain tail, interruption, budget, and shifted prefix never prove coverage", async () => {
@@ -84,6 +109,11 @@ test("browser scans a second rendered batch with independent level-one identitie
         assert.equal(result.head,"comment:1-1");
         assert.deepEqual(result.records.map(record=>record.independent_comment_id),["1-1","1-2","1-3"]);
         assert.ok(reader.rendering.advances.length);
+        const overlap = await scanIncrement(
+            historyPage(page,"fixture",{navigate:async (tab,url)=>{await tab.goto(url);},gate:async()=>null},
+                20,"comment",true), "comment", "comment:1-1");
+        assert.equal(overlap.stop, "checkpoint");
+        assert.deepEqual(overlap.records.map(record => record.independent_comment_id), ["1-1", "1-2"]);
     } finally {
         await browser.close();
     }
@@ -111,4 +141,66 @@ test("equal totals retain distinct reasons and the exact termination cause", asy
         {issue:"date_unverified"}, {issue:"unidentified_reply"}, {boundary:"tail_unverified"}],null);
     assert.deepEqual(result.skipReasons,{outside_type:1, unidentified_reply:2, date_unverified:1});
     assert.equal(result.stop,"tail_unverified");
+});
+
+test("identical visible replies without child IDs keep separate repeatable observation keys", async () => {
+    const record = { day:"2026-12-05", offset_minutes:480, card_key:"a".repeat(64), body:"same" };
+    const rows = [{record}, {record}];
+    const first = await read(rows, null, "comment");
+    assert.equal(first.records.length, 2);
+    assert.notEqual(first.records[0].card_key, first.records[1].card_key);
+    assert.deepEqual((await read(rows, null, "comment")).records, first.records);
+    assert.equal(first.head, null);
+});
+
+test("delayed Stella comments with no Dec 4 activity and password dialog followed by two dated posts", {
+    skip: !process.env.HEARTS2LINE_BROWSER_SMOKE,
+}, async () => {
+    const { createRequire } = await import("node:module");
+    const { chromium } = createRequire(import.meta.url)(process.env.HEARTS2LINE_PLAYWRIGHT);
+    const { historyPage } = await import("../src/hearts2line_history.mjs");
+    const { visibleGate } = await import("../src/hearts2line_sync.mjs");
+    const browser = await chromium.launch({channel:"chrome", headless:true});
+    try {
+        const context = await browser.newContext({timezoneId:"Asia/Singapore", serviceWorkers:"block"});
+        const page = await context.newPage();
+        await page.clock.setFixedTime(new Date("2026-12-06T12:00:00+08:00"));
+        let navigations = 0;
+        const io = {gate:visibleGate, navigate:async (tab,url) => {navigations++; await tab.goto(url);}};
+        const comments = [1,2].map(n => '<div class="profile-comment-item-_-wrap"><a href="/hearts2hearts/artist/1-10/comment/1-20?anchor=2-'+n+'">link</a>'
+            + '<span class="profile-comment-item-content-_-date">2026. 12. 03. 09:15</span>'
+            + '<span class="profile-comment-item-content-_-name">Stella</span>'
+            + '<span class="profile-comment-item-content-_-text">reply '+n+'</span></div>').join("");
+        const posts = '<dialog id="lock"><h2>Post password</h2></dialog>'
+            + '<div class="profile-content-post-list-_-item"><div class="post-module-_-footer">'
+            + '<button onclick="document.getElementById(&quot;lock&quot;).showModal()">Comments</button></div></div>'
+            + [1,2].map(n => '<div class="profile-content-post-list-_-item"><a href="/hearts2hearts/artist/2-'+n+'">link</a>'
+                + '<span class="secret_post">locked</span><span class="avatar-decorator-_-subtitle">2026. 12. 03. 09:1'+(5-n)+'</span></div>').join("");
+        await context.route("**/*", route => route.fulfill({contentType:"text/html; charset=utf-8",
+            body:new URL(route.request().url()).search ? '<h2 class="profile-info-description-v2-_-profile_name">Stella</h2>'
+                + '<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",'+JSON.stringify(comments)+'),9000)</script>' : posts}));
+        for (const kind of ["comment","post"]) {
+            const result = await scanIncrement(historyPage(page,"fixture",io,20,kind,true),kind,null);
+            assert.equal(result.reason,"date_boundary",JSON.stringify({kind, result}));
+            assert.equal(result.records.length,0);
+            if (kind === "post") assert.equal(result.skipReasons.post_password,1);
+        }
+        assert.equal(navigations,2);
+    } finally { await browser.close(); }
+});
+
+test("a blank profile stays incomplete after one retry; an access gate stops immediately", async () => {
+    const { historyPage } = await import("../src/hearts2line_history.mjs");
+    const absent = {filter(){return this;}, first(){return this;}, async count(){return 0;},
+        async waitFor(){throw Error("fixture timeout");}};
+    const page = {locator:()=>absent};
+    for (const gate of [null,"rate_limited"]) {
+        let visits = 0;
+        const reader = historyPage(page,"fixture",{navigate:async()=>{visits++;},gate:async()=>gate},20,"comment",true);
+        const result = await scanIncrement(reader,"comment",null);
+        assert.equal(result.reason,"incomplete");
+        assert.equal(result.stop,gate || "list_first_timeout");
+        assert.equal(visits,gate ? 1 : 2);
+        assert.equal(result.head,null);
+    }
 });
