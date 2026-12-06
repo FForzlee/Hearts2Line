@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
 from hearts2line_data import SINGAPORE, WINDOW_START, Scope, Store
-from hearts2line_web_sync import (CHECK_SINCE_LABEL, LISTS, LOGIN_EVIDENCE, PREVIOUS_DATE_BOUNDARY,
+from hearts2line_web_sync import (CHECK_SINCE, CHECK_SINCE_LABEL, LEGACY_COMPLETE_RESULTS, LISTS, LOGIN_EVIDENCE,
                                  RESULTS, SyncJob, run_online_sync)
 
 LOOPBACK = "127.0.0.1"
@@ -34,7 +34,7 @@ FORM_LIMIT = 512
 SNIPPET_THRESHOLD = 300
 SNIPPET_CONTEXT = 85
 CHECKED_RESULTS = {RESULTS[key] for key in ("inserted", "updated", "duplicate", "empty_list", "no_eligible", "checkpoint", "date_boundary", "confirmed_end")}
-CHECKED_RESULTS.add(PREVIOUS_DATE_BOUNDARY)
+CHECKED_RESULTS.update(LEGACY_COMPLETE_RESULTS)
 LOGIN_RESULTS = {RESULTS["login_required"], RESULTS["community_members_only"],
                  *(f'{RESULTS["login_required"]}（{reason}）' for reason in LOGIN_EVIDENCE.values())}
 STATIC = Path(__file__).with_name("hearts2line_web.css")
@@ -43,12 +43,12 @@ CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'
        "base-uri 'none'; frame-ancestors 'none'")
 
 
-def filters_from(query):
+def filters_from(query, *, start_default=WINDOW_START.date()):
     raw = parse_qs(query, keep_blank_values=True, max_num_fields=24)
     form = {key: raw.get(key, [""])[-1] for key in ("member", "kind", "start", "end", "size", "page", "q")}
     if form["kind"] and form["kind"] not in KINDS:
         raise ValueError("请选择有效的动态类型。")
-    start = date.fromisoformat(form["start"]) if form["start"] else WINDOW_START.date()
+    start = date.fromisoformat(form["start"]) if form["start"] else start_default
     end = date.fromisoformat(form["end"]) if form["end"] else None
     if end and start > end:
         raise ValueError("结束日期须晚于或等于开始日期。")
@@ -198,8 +198,8 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
                         f'{"帖子" if k == "post" else "评论及回复"}</label> '
                         for m, k in LISTS)
         choices = (f'<fieldset><legend>本次检查</legend>{boxes}</fieldset>'
-                   f'<p>每路首次检查覆盖至 {CHECK_SINCE_LABEL}零点（UTC+8，含当天），按艺人发言时间判断。'
-                   '补查完成后，逐路查到上次确认的位置。</p><script defer src="/check-selection.js"></script>')
+                   f'<p>最早查询 {CHECK_SINCE_LABEL}零点（UTC+8，含当天）。按艺人发言时间检查，跳过已确认归档的时间段。'
+                   '</p><script defer src="/check-selection.js"></script>')
     form = f"""
         <form method="post" action="{target}">
           <input type="hidden" name="token" value="{escape(token)}">
@@ -216,7 +216,7 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
 
 
 def layout(inner, token, panel, *, cloud=False, loading=False, cloud_checks=False, quit_action="/quit"):
-    since = WINDOW_START.date()
+    since = min(CHECK_SINCE, WINDOW_START.date()) if cloud else WINDOW_START.date()
     mode = "云端阅读" if cloud_checks else "云端只读" if cloud else "本地只读"
     title = f" · {mode}" if cloud else ""
     reading_script = '' if cloud else '<script defer src="/reading.js"></script>'
@@ -404,7 +404,10 @@ def page_links(form, page, last):
 
 def render_timeline(store, query, *, cloud=False):
     try:
-        filters = filters_from(query)
+        start = min(CHECK_SINCE, WINDOW_START.date()) if cloud else WINDOW_START.date()
+        filters = filters_from(query, start_default=start)
+        if cloud:
+            filters[1]["floor"] = datetime.combine(start, time.min, SINGAPORE)
     except (ValueError, OverflowError):
         return invalid_filters()
     return timeline_content(store, filters, cloud=cloud)

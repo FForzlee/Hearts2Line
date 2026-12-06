@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { historyPage } from "../src/hearts2line_history.mjs";
-import { scanIncrement } from "../src/hearts2line_increment.mjs";
+import { scanCoverage } from "../src/hearts2line_coverage.mjs";
 import { activityCards, activityUrl, discoverOne, readActivityCard } from "../src/hearts2line_rendered.mjs";
 import { restrictMedia, visibleGate } from "../src/hearts2line_sync.mjs";
 
@@ -24,8 +24,8 @@ const posts = [
     ["1-2", date, viewer("Fictional day-only post")],
     ["1-3", date, viewer(photo)],
     ["1-4", date, viewer(video)],
-    ["1-5", "2026. 12. 03.", viewer("Outside the increment")],
-    ["1-6", "2026. 12. 03.", viewer("Also outside the increment")],
+    ["1-5", "2026. 11. 30.", viewer("Outside the increment")],
+    ["1-6", "2026. 11. 30.", viewer("Also outside the increment")],
 ];
 const invalidPosts = [
     ["1-7", date, ""],
@@ -35,7 +35,8 @@ const invalidPosts = [
     ["1-11", "2026. 02. 29.", viewer(photo)],
 ];
 const postCards = rows => rows.map(([id, label]) => '<div class="profile-content-post-list-_-item">' +
-    timestamp(label) + (["1-5", "1-6"].includes(id) ? '<span class="line-clamp-node-view-_-container">Outside ' + id + '</span>' : '') +
+    timestamp(label) + (["1-5", "1-6"].includes(id) ? '<a href="' + postPath(id) + '">Outside ' + id + '</a>'
+        + '<span class="line-clamp-node-view-_-container">Outside ' + id + '</span>' : '') +
     (id === "1-12" ? '<a href="' + postPath(id) + '"><span class="secret_post">Password</span></a>' : '') +
     '<div class="post-module-_-footer"><button onclick="location.href=\'' +
     postPath(id) + '\'">Comments</button></div></div>').join("");
@@ -117,8 +118,9 @@ test("fictional day-only and media posts survive rendered collection, replay, ar
         });
         await restrictMedia(context);
         const navigate = async (tab, url) => { await tab.goto(url); return visibleGate(tab, true); };
-        const collect = kind => scanIncrement(historyPage(page, "fixture-member", { navigate, gate: visibleGate },
-            1, kind, true), kind, null);
+        const collect = kind => scanCoverage(historyPage(page, "fixture-member", { navigate, gate: visibleGate },
+            Infinity, kind, true), { cutoff: Date.parse("2026-12-01T00:00:00+08:00"),
+            until: Date.parse("2026-12-06T12:00:00+08:00"), covered: [] });
         const postScan = await collect("post");
         assert.deepEqual(postScan.records.map(record => record.url), posts.slice(0, 4).map(([id]) => origin + postPath(id)));
         assert.equal(postScan.stop, "date_boundary", JSON.stringify(postScan.skipReasons));

@@ -3,7 +3,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from time import monotonic
@@ -24,16 +24,15 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import webbrowser
 
 from hearts2line_archive import ArchiveError, HOSTS, MANIFEST, load_shards, memory_shards, parse_manifest
-from hearts2line_cloud_sync import (COLLECTION_BUDGET, COLLECTION_STAGES, TOKEN_ENV, BranchChanged, CollectionStalled,
+from hearts2line_cloud_sync import (COLLECTION_STAGES, TOKEN_ENV, BranchChanged, CollectionStalled,
                                    GitHubWriter, UploadError, UploadUnconfirmed,
-                                   apply_round, archive_candidates, batch_diagnostics, collect_online, prepare_change)
+                                   apply_round, archive_candidates, batch_diagnostics, collect_online, merge_coverage, prepare_change)
 from hearts2line_data import Store, SINGAPORE
 from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
 from hearts2line_web_sync import (CHECK_SINCE, LISTS as LIST_ORDER, RESULTS, CheckSummary, SyncStatus,
                                  read_summary, write_atomic, write_summary)
 
 DEFAULT_RATE_LIMIT_SECONDS = 3600
-CHECK_REUSE_SECONDS = 60
 
 
 def rate_limit_deadline(value, now):
@@ -178,10 +177,6 @@ class CloudState:
         self.upload_generation = 0
         self.upload_status = ""
         self.upload_error = ""
-        self.recent_checks = {}
-        self.online_selected = ()
-        self.reused_checks = {}
-        self.budget_message = ""
 
     def _read_rate_limit(self):
         if self.rate_path is None:
@@ -251,8 +246,6 @@ class CloudState:
                 else:
                     if replacement:
                         previous, self.snapshot = self.snapshot, replacement
-                        if previous is not None and previous.version != replacement.version:
-                            self.recent_checks.clear()
                         if previous:
                             previous.store.close()
                     self.load_failed = problem is not None
@@ -266,36 +259,15 @@ class CloudState:
                     or self.pending is not None or self.rate_unreadable or (self.rate_until and self.clock() < self.rate_until)):
                 return
             self.selected = selected
-            now = self.clock()
-            self.reused_checks = {pair: self.recent_checks[pair] for pair in selected
-                                  if pair in self.recent_checks and timedelta(0) <= now - self.recent_checks[pair][0] < timedelta(seconds=CHECK_REUSE_SECONDS)}
-            self.online_selected = tuple(pair for pair in selected if pair not in self.reused_checks)
-            for pair in self.online_selected:
-                self.recent_checks.pop(pair, None)
             self.progress_text = "正在启动浏览器并确认会话"
             self.check_started = monotonic()
             self.progress_at = self.check_started
             self.check = replace(self.check, generation=generation + 1, state="running")
             self.upload_status = self.upload_error = ""
-            self.budget_message = f"本轮翻页 0 / {COLLECTION_BUDGET['pages']} 次；详情 0 / {COLLECTION_BUDGET['details']} 次。"
-            if not self.online_selected:
-                rows, notes = self._merge_reused(tuple((0,0,0,0,0,RESULTS['not_selected']) for _ in LIST_ORDER), ('',)*4)
-                self._finish_check('complete', rows, notes)
-                return
             try:
                 Thread(target=self._check, args=(self.snapshot,), daemon=True).start()
             except RuntimeError:
                 self._finish_check("failed", ())
-
-    def _merge_reused(self, rows, notes):
-        rows, notes = list(rows), list(notes)
-        for i, pair in enumerate(LIST_ORDER):
-            if pair in self.reused_checks:
-                when, old = self.reused_checks[pair]
-                rows[i] = (0, 0, 0, 0, 0, old[-1])
-                notes[i] = ('复用上次完整检查结果，原检查时间：' + when.astimezone(SINGAPORE).strftime('%Y-%m-%d %H:%M:%S')
-                            + f'（UTC+8）；上次新增 {old[0]} 条，编辑 {old[1]} 条。本次新增和编辑均为 0。')
-        return tuple(rows), tuple(notes)
 
     def _finish_check(self, state, rows, diagnostics=()):
         self.progress_at = None
@@ -309,27 +281,59 @@ class CloudState:
                 failed = True
         self.check = SyncStatus(self.check.generation, state, latest, failed)
 
-    def _marks(self, version):
-        if self.mark_path:
-            try:
-                raw = json.loads(self.mark_path.read_text(encoding="utf-8"))
-                # Positions only prove coverage for the cutoff used to record them.
-                if (isinstance(raw, dict) and raw.get("version") == version
-                        and raw.get("since") == CHECK_SINCE.isoformat() and isinstance(raw.get("heads"), dict)):
-                    return {key: head for key, head in raw["heads"].items()
-                            if isinstance(head, str) and re.fullmatch(r"(post|comment|reply):[0-9]+-[0-9]+", head)}
-            except (ValueError, OSError):
-                pass
+    def _marks(self, snapshot):
+        if not self.mark_path:
+            return {}
+        try:
+            raw = json.loads(self.mark_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            if raw.get("schema") == 2 and raw.get("manifest") == snapshot.manifest_sha256:
+                return {key: merge_coverage(ranges) for key, ranges in raw["ranges"].items()
+                        if key in {":".join(pair) for pair in LIST_ORDER}}
+            if raw.get("since") == "2026-12-03" and isinstance(raw.get("heads"), dict):
+                return self._legacy_coverage(raw, snapshot)
+        except (AttributeError, KeyError, ValueError, OSError, CloudError, ArchiveError):
+            pass
         return {}
 
-    def _confirm_marks(self, version):
+    def _legacy_coverage(self, raw, snapshot):
+        version = raw.get("version")
+        if not isinstance(version, str) or not re.fullmatch(r"[a-f0-9]{40}", version):
+            return {}
+        if version != snapshot.version:
+            old = self.source.load(version)
+            with closing(old.store):
+                if old.manifest_sha256 != snapshot.manifest_sha256:
+                    return {}
+        start = int(datetime(2026, 12, 3, tzinfo=SINGAPORE).timestamp() * 1000)
+        ranges = {}
+        for member, list_kind in LIST_ORDER:
+            key = member + ":" + list_kind
+            match = re.fullmatch(r"(post|comment|reply):([0-9]+-[0-9]+)", str(raw["heads"].get(key)))
+            if not match:
+                continue
+            kind, event_id = match.groups()
+            if (kind == "post") != (list_kind == "post"):
+                continue
+            rows = snapshot.store.db.execute(
+                """SELECT earliest_utc FROM events WHERE source='weverse' AND community='hearts2hearts'
+                   AND member_key=? AND kind=? AND platform_event_id=?""", (member, kind, event_id)).fetchall()
+            if len(rows) == 1 and rows[0][0]:
+                instant = datetime.fromisoformat(rows[0][0])
+                if instant.tzinfo is not None:
+                    end = int(instant.timestamp() * 1000)
+                    if start < end:
+                        ranges[key] = [[start, end]]
+        return ranges
+
+    def _confirm_marks(self, manifest):
         if self.pending_marks is not None and self.mark_path:
             try:
                 self.mark_path.parent.mkdir(parents=True, exist_ok=True)
-                write_atomic(self.mark_path, {"version": version, "since": CHECK_SINCE.isoformat(),
-                                              "heads": self.pending_marks})
+                write_atomic(self.mark_path, {"schema": 2, "manifest": manifest, "ranges": self.pending_marks})
             except OSError:
-                self.error = "检查位置未能保存，下次会重新核对。"
+                self.error = "检查覆盖未能保存，下次会重新核对。"
         self.pending_marks = None
 
     def _progress_label(self, update):
@@ -373,11 +377,14 @@ class CloudState:
         change = None
         state, rows = "failed", ()
         try:
-            heads = self._marks(original.version)
+            ranges = self._marks(original)
+            cutoff = int(datetime.combine(CHECK_SINCE, time.min, SINGAPORE).timestamp() * 1000)
+            until = int(self.clock().timestamp() * 1000)
+            window = dict(cutoff=cutoff, until=until, ranges=ranges)
             if self.live_collector:
-                report = self.collector(heads, selected=self.online_selected, archive=archive_candidates(original.store))
+                report = self.collector(window, selected=self.selected, archive=archive_candidates(original.store))
             else:
-                report = self.collector(heads, selected=self.online_selected)
+                report = self.collector(window, selected=self.selected)
             with self.lock:
                 self.progress_text = "正在核对记录并整理归档"
                 self.progress_at = None
@@ -390,28 +397,15 @@ class CloudState:
             state, rows = apply_round(staged, report)
             diagnostics = batch_diagnostics(report)
             diagnostics = diagnostics or ('',) * 4
-            now = self.clock()
-            recent = {}
-            next_heads = heads.copy()
-            for batch in report.get('batches', []):
-                pair = batch['member'], batch['kind']
-                row = report['rows'][LIST_ORDER.index(pair)]
-                if pair in self.online_selected and batch['reason'] in ('checkpoint', 'date_boundary', 'confirmed_end') and not row['errors']:
-                    key = ':'.join(pair)
-                    if batch['head']:
-                        next_heads[key] = batch['head']
-                    else:
-                        next_heads.pop(key, None)
-                    try:
-                        finished = datetime.fromisoformat(batch['finished_at'].replace('Z', '+00:00'))
-                        if finished.tzinfo and timedelta(0) <= now - finished < timedelta(seconds=CHECK_REUSE_SECONDS):
-                            recent[pair] = (finished, rows[LIST_ORDER.index(pair)])
-                    except (KeyError, ValueError, TypeError, OverflowError):
-                        pass
-            rows, diagnostics = self._merge_reused(rows, diagnostics)
-            budget = report.get('budget')
-            if budget:
-                self.budget_message = f"本轮翻页 {budget['used']['pages']} / {budget['limits']['pages']} 次；详情 {budget['used']['details']} / {budget['limits']['details']} 次。"
+            next_ranges = ranges.copy()
+            for batch in report.get("batches", []):
+                pair = batch["member"], batch["kind"]
+                added = merge_coverage(batch.get("coverage", []))
+                if pair not in self.selected or any(not cutoff <= lo < hi <= until for lo, hi in added):
+                    raise ValueError("Coverage outside requested scan")
+                if added:
+                    key = ":".join(pair)
+                    next_ranges[key] = merge_coverage(ranges.get(key, []) + added)
             change = prepare_change(staged, before, original.entries)
             counts = dict(original.counts)
             if change is not None:
@@ -430,11 +424,10 @@ class CloudState:
                 if self.closed:
                     return
                 self.snapshot = replace(original, store=staged, counts=counts)
-                self.recent_checks.update(recent)
                 staged = None
                 original.store.close()
-                if next_heads != heads or (change is not None and heads):
-                    self.pending_marks = next_heads
+                if next_ranges != ranges or (change is not None and ranges):
+                    self.pending_marks = next_ranges
                 if change is not None:
                     self.pending = change
                     self.uploading = True
@@ -443,7 +436,7 @@ class CloudState:
                     self.upload_status = "pending"
                 elif state != "failed":
                     self.upload_status = "unchanged"
-                    self._confirm_marks(original.version)
+                    self._confirm_marks(original.manifest_sha256)
                 self._finish_check(state, rows, diagnostics)
         except CollectionStalled as stalled:
             with self.lock:
@@ -519,7 +512,7 @@ class CloudState:
                                         manifest_sha256=manifest_sha)
                 self.pending = None
                 self.error = None
-                self._confirm_marks(saved)
+                self._confirm_marks(manifest_sha)
             self.upload_status, self.upload_error = outcome, detail
             self.uploading = False
 
@@ -582,8 +575,6 @@ class CloudState:
                 controls += f'<p role="status">Weverse 限流，四路检查已暂停；最早可在 {local}（UTC+8）刷新页面后手动再次检查。</p>'
                 if self.rate_write_failed:
                     controls += '<p role="alert">暂停状态未能保存，重启后可能失效。</p>'
-            if self.budget_message:
-                controls += f'<p>{escape(self.budget_message)}</p>'
             tracking = self.check.state == "running" or self.uploading
             if tracking:
                 stage = "正在写回并确认 GitHub 归档" if self.uploading else self.progress_text

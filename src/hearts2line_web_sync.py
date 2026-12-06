@@ -1,4 +1,4 @@
-"""One manually requested, bounded check for the local reading service."""
+"""One manually requested check for the local reading service."""
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -16,11 +16,12 @@ from hearts2line_data import SINGAPORE
 
 LISTS = (("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment"))
 TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
-CHECK_SINCE = date(2026, 12, 3)
-CHECK_SINCE_LABEL = f"{CHECK_SINCE.month} 月 {CHECK_SINCE.day} 日"
+CHECK_SINCE = date.fromisoformat(os.environ.get("HEARTS2LINE_CHECK_SINCE", "2026-12-01"))
+CHECK_SINCE_LABEL = f"{CHECK_SINCE.year} 年 {CHECK_SINCE.month} 月 {CHECK_SINCE.day} 日"
 PREVIOUS_DATE_BOUNDARY = "已覆盖至 12 月 4 日"
+LEGACY_COMPLETE_RESULTS = {PREVIOUS_DATE_BOUNDARY, "已覆盖至 12 月 3 日", "已查到上次位置"}
 RESULTS = {
-    "checkpoint": "已查到上次位置", "date_boundary": f"已覆盖至 {CHECK_SINCE_LABEL}",
+    "checkpoint": "所选时间范围已覆盖", "date_boundary": "已到达最早查询时间",
     "confirmed_end": "已查至列表末尾", "incomplete": "覆盖未完成",
     "inserted": "已保存", "updated": "已编辑", "duplicate": "已存且无变化",
     "empty_list": "首批为空", "no_eligible": "首批未发现合格记录",
@@ -101,7 +102,7 @@ def run_online_sync(database):
 
 
 FINISHED_STATES = {"complete", "paused", "failed"}
-RESULT_LABELS = frozenset(RESULTS.values()) | {PREVIOUS_DATE_BOUNDARY} | {
+RESULT_LABELS = frozenset(RESULTS.values()) | LEGACY_COMPLETE_RESULTS | {
     f'{RESULTS["login_required"]}（{evidence}）' for evidence in LOGIN_EVIDENCE.values()
 }
 

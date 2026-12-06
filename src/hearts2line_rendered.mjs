@@ -459,6 +459,37 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
     }
 }
 
+export async function activityCardPosition(card, kind) {
+    const timing = await evidence(card, kind === "post"
+        ? cls("avatar-decorator-_-subtitle") : cls("profile-comment-item-content-_-date"));
+    const publication = renderedDate(timing);
+    if (!publication) return {};
+    const addresses = await card.evaluate(node => [...new Set([
+        node.closest("a[href]")?.href, ...Array.from(node.querySelectorAll("a[href]"), link => link.href),
+    ].filter(Boolean))]);
+    const ids = new Set();
+    for (const address of addresses) {
+        const url = new URL(address);
+        const anchors = url.searchParams.getAll("anchor");
+        if (kind === "comment") url.searchParams.delete("anchor");
+        const target = officialActivityUrl(url.href, kind);
+        if (!target) continue;
+        if (kind === "post") ids.add("post:" + url.pathname.split("/").at(-1));
+        if (kind === "comment" && anchors.length === 1 && /^\d+-\d+$/.test(anchors[0]) && anchors[0] !== target.id)
+            ids.add("reply:" + anchors[0]);
+    }
+    const id = await card.getAttribute("data-comment-id");
+    if (kind === "comment" && /^\d+-\d+$/.test(id || "")
+        && await card.getAttribute("data-event-kind") === "comment") ids.add("comment:" + id);
+    const identity = ids.size === 1 ? [...ids][0] : null;
+    return {
+        // Without a stable ID, keep the full visible bucket at interval boundaries.
+        publication: { ...publication, instant: identity ? publication.instant : undefined,
+            list_minute: clockMinute(clockParts(timing.label)) },
+        identity,
+    };
+}
+
 export async function listPostMinute(card) {
     return clockMinute(clockParts(await readText(card, cls("avatar-decorator-_-subtitle"))));
 }

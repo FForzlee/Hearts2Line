@@ -588,11 +588,12 @@ class Store:
     def grouped_timeline(self, *, page: int, size: int, since: datetime = WINDOW_START,
                          until: datetime | None = None, member_key: str | None = None,
                          kind: Kind | None = None, query: str = "", source: str | None = None,
-                         community: str | None = None, subscribed_only: bool = True):
+                         community: str | None = None, subscribed_only: bool = True,
+                         floor: datetime = WINDOW_START):
         if type(page) is not int or type(size) is not int or page < 1 or size < 1:
             raise ValueError("Invalid grouped timeline pagination")
         clause, params = self._timeline_selection(since, until, member_key, kind, query,
-                                                  source, community, subscribed_only)
+                                                  source, community, subscribed_only, floor)
         # Post IDs and child root references use the same source/community namespace.
         # An absent reference gets its own partition keyed by the local event ID.
         scope = "source, community, thread_ref, standalone_id"
@@ -627,7 +628,8 @@ class Store:
         return total, groups, page, rows
 
     @staticmethod
-    def _timeline_selection(since, until, member_key, kind, query, source, community, subscribed_only):
+    def _timeline_selection(since, until, member_key, kind, query, source, community, subscribed_only,
+                            floor=WINDOW_START):
         return (
             """FROM events e JOIN members m USING (source, community, member_key)
                WHERE (:subscribed = 0 OR m.subscribed = 1) AND (e.platform_event_id IS NOT NULL OR e.observation_key GLOB 'profile-card:*')
@@ -640,7 +642,7 @@ class Store:
                    AND (:source IS NULL OR e.source = :source)
                    AND (:community IS NULL OR e.community = :community)
                    AND (:query = '' OR instr(e.body_text, :query) > 0)""",
-            dict(start=max(utc_text(since), utc_text(WINDOW_START)), end=utc_text(until),
+            dict(start=max(utc_text(since), utc_text(floor)), end=utc_text(until),
                  member=member_key, kind=kind, query=query, source=source, community=community,
                  subscribed=subscribed_only),
         )

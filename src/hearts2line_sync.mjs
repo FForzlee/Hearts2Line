@@ -1,5 +1,5 @@
 import { historyPage, runHistory } from "./hearts2line_history.mjs";
-import { scanIncrement } from "./hearts2line_increment.mjs";
+import { scanCoverage } from "./hearts2line_coverage.mjs";
 import { runBounded } from "./hearts2line_backfill.mjs";
 import { activityUrl, discoverOne, listReadIssue } from "./hearts2line_rendered.mjs";
 import { spawnSync } from "node:child_process";
@@ -508,8 +508,7 @@ async function main() {
             });
         }
         if (cloud) {
-            const budget = createCollectionBudget();
-            const marks = JSON.parse(process.env.HEARTS2LINE_CHECKPOINTS || "{}");
+            const {cutoff, until, ranges} = JSON.parse(process.env.HEARTS2LINE_SCAN_WINDOW);
             const archive = process.env.HEARTS2LINE_ARCHIVE_INDEX
                 ? JSON.parse(await readFile(process.env.HEARTS2LINE_ARCHIVE_INDEX, 'utf8')) : {};
             const batches = [];
@@ -525,11 +524,12 @@ async function main() {
                 async discover(page, id, kind, navigate, gate) {
                     const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
                     const progress = (stage, count, step) => reportProgress(member, kind, stage, count, step);
-                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate, progress, archive, member, budget }, 20, kind, true),
-                        kind, marks[member + ":" + kind]);
+                    const batch = await scanCoverage(
+                        historyPage(page, id, { navigate, gate, progress, archive, member }, Infinity, kind, true),
+                        { cutoff, until, covered: ranges[member + ":" + kind] || [] });
                     records.push(...batch.records.map(record => ({ ...record, member, kind })));
-                    batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length,
-                        stop: batch.stop, skips: batch.skipReasons, finished_at: new Date().toISOString() });
+                    batches.push({ member, kind, reason: batch.reason, head: null, count: batch.records.length,
+                        stop: batch.stop, skips: batch.skipReasons, coverage: batch.coverage });
                     return { issue: batch.issue, skipped: batch.skipped };
                 },
                 interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
@@ -537,7 +537,7 @@ async function main() {
             if (cancelled) return 1;
             if (round.rows.some(row => row.result === "rate_limited") && !rateLimitedContexts.has(context))
                 console.log(JSON.stringify({ rate_limit: null }));
-            console.log(JSON.stringify({ ...round, records, batches, budget: {used:budget.used, limits:budget.limits} }));
+            console.log(JSON.stringify({ ...round, records, batches }));
             return round.rows.some(row => row.paused > 0) ? 2 : 0;
         }
         const rounds = mode === "verify" ? 2 : 1;

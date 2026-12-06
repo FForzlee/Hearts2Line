@@ -3,6 +3,7 @@
 from base64 import b64encode
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
 from queue import Empty
@@ -15,14 +16,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, load_shards, memory_shards
-from hearts2line_data import Store
+from hearts2line_data import SINGAPORE, Store
 from hearts2line_sync import save
 from hearts2line_web_sync import LISTS, RESULTS, TOKEN_ENV, browser_command, normalize_report_rows
 from hearts2line_worker import collection_worker
 
 
 COLLECTION_IDLE_SECONDS = 120
-COLLECTION_BUDGET = json.loads(Path(__file__).with_name('hearts2line_budget.json').read_text(encoding='utf-8'))
 COLLECTION_STAGES = {
     "startup": "正在启动专用浏览器",
     "preflight": "正在确认浏览器会话",
@@ -33,6 +33,21 @@ COLLECTION_STAGES = {
     "closing": "正在关闭专用浏览器并确认采集结束",
 }
 PROGRESS_ORDER = {stage: i for i, stage in enumerate(("preflight", "open", "restore", "next", "card"))}
+
+
+def merge_coverage(ranges):
+    if not isinstance(ranges, list) or any(
+        not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+        or not 0 <= pair[0] < pair[1] <= 253402300799999 for pair in ranges
+    ):
+        raise ValueError("Invalid coverage intervals")
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
 
 
 class CollectionStalled(TimeoutError):
@@ -47,7 +62,7 @@ def progress_position(update, selected):
     pair = update.get("member"), update.get("kind")
     stage, count, step = update.get("stage"), update.get("count"), update.get("step", 0)
     if (pair not in selected or not isinstance(stage, str) or stage not in PROGRESS_ORDER
-            or type(count) is not int or count < 0 or type(step) is not int or not 0 <= step <= 20
+            or type(count) is not int or count < 0 or type(step) is not int or step < 0
             or (stage != "restore" and step) or (stage in ("preflight", "open") and count)):
         return None
     return selected.index(pair), count, PROGRESS_ORDER[stage], step
@@ -89,19 +104,19 @@ def archive_candidates(store):
     return candidates
 
 
-def collect_online(checkpoints=None, progress=None, selected=LISTS, *, rate_limit=None, archive=None, worker=collection_worker,
+def collect_online(scan_window=None, progress=None, selected=LISTS, *, rate_limit=None, archive=None, worker=collection_worker,
                    clock=monotonic, idle_timeout=COLLECTION_IDLE_SECONDS):
     with TemporaryDirectory(prefix='hearts2line-check-') as directory:
         path = Path(directory) / 'archive.json'
         path.write_text(json.dumps(archive or {}, ensure_ascii=False), encoding='utf-8')
-        return _collect_online(checkpoints, progress, selected, rate_limit=rate_limit, archive_path=path,
+        return _collect_online(scan_window, progress, selected, rate_limit=rate_limit, archive_path=path,
                                worker=worker, clock=clock, idle_timeout=idle_timeout)
 
 
-def _collect_online(checkpoints, progress, selected, *, rate_limit, archive_path, worker, clock, idle_timeout):
+def _collect_online(scan_window, progress, selected, *, rate_limit, archive_path, worker, clock, idle_timeout):
     command, environment = browser_command("sync", "--cloud")
     environment['HEARTS2LINE_ARCHIVE_INDEX'] = str(archive_path)
-    environment["HEARTS2LINE_CHECKPOINTS"] = json.dumps(checkpoints or {})
+    environment["HEARTS2LINE_SCAN_WINDOW"] = json.dumps(scan_window or {})
     environment["HEARTS2LINE_SELECTED"] = json.dumps([":".join(pair) for pair in selected])
     environment["HEARTS2LINE_MANAGED_WORKER"] = "1"
     member, kind = selected[0]
@@ -155,6 +170,7 @@ COVERAGE = {"checkpoint", "date_boundary", "confirmed_end", "incomplete"}
 
 
 REASONS = {**RESULTS, "page_budget": "达到批次上限", "tail_unverified": "列表未增长，末尾未经确认",
+           "covered_interval": "时间段已归档",
            "list_shifted": "列表顺序变化", "batch_shifted": "批次顺序变化", "repeat_batch": "重复批次",
            "outside_type": "范围外活动", "restricted": "受限内容", "reply_or_unmatched": "回复未能匹配",
            "unidentified_reply": "无法识别回复", "identity_unverified": "身份未核实",
@@ -173,7 +189,15 @@ def batch_diagnostics(report):
             raise ValueError("Invalid skip counts")
         detail = "、".join(f"{REASONS.get(key, '其他')} {n}" for key, n in counts.items()) or "无"
         stop = row["result"] if row["errors"] and row["result"] in RESULTS else batch.get("stop", row["result"])
-        notes.append(f"跳过明细：{detail}。停止原因：{REASONS.get(stop, '其他读取异常')}。")
+        coverage = merge_coverage(batch.get("coverage", []))
+        note = f"跳过明细：{detail}。停止原因：{REASONS.get(stop, '其他读取异常')}。"
+        if coverage:
+            epoch = datetime(1970, 1, 1, tzinfo=timezone.utc).astimezone(SINGAPORE)
+            spans = "、".join(" 至 ".join(
+                (epoch + timedelta(milliseconds=edge)).strftime("%Y-%m-%d %H:%M:%S") for edge in pair
+            ) for pair in coverage)
+            note += f"本轮确认覆盖 {spans}（UTC+8）。"
+        notes.append(note)
     return tuple(notes)
 
 

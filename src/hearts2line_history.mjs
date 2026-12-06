@@ -1,4 +1,5 @@
-import { activityCards, activityUrl, listPostMinute, readActivityCard } from "./hearts2line_rendered.mjs";
+import { activityCardPosition, activityCards, activityUrl, listPostMinute, officialActivityUrl, readActivityCard } from "./hearts2line_rendered.mjs";
+import { publicationWindow } from "./hearts2line_coverage.mjs";
 import { HARD_PAUSES, openInitial, openNext, snapshot } from "./hearts2line_backfill.mjs";
 
 const start = Date.parse("2026-12-01T00:00:00+08:00");
@@ -173,7 +174,7 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             pages = 1;
             return result;
         },
-        async read(index) {
+        async read(index, skipDetail) {
             if (!ready) {
                 io.progress?.("restore", index);
                 let current = await reload(true);
@@ -215,6 +216,12 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
                 const marker = '[class*="pinned" i], [class*="pin-badge" i], [aria-label*="pinned" i], [title*="置顶"], [data-pinned="true"]';
                 return node.matches(marker) || Boolean(node.querySelector(marker));
             });
+            const duplicateHint = incremental && current.indexOf(current[index]) !== current.lastIndexOf(current[index]);
+            const batchEnd = index + 1 === current.length;
+            const position = skipDetail ? await activityCardPosition(card, kind) : {};
+            const window = publicationWindow(position.publication);
+            if (skipDetail?.(window))
+                return { window, identity: duplicateHint ? null : position.identity, covered: true, pinned, batchEnd };
             const reuse = incremental && (io.archive || io.budget) ? {archive: io.archive, member: io.member, budget: io.budget} : null;
             const result = await readActivityCard(page, card, kind, member, io.gate, incremental, reuse)
                 .catch(() => ({ issue: "detail_unavailable" }));
@@ -222,7 +229,7 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             ready = before === page.url();
             const after = await io.gate(page, true);
             if (HARD_PAUSES.has(after)) return { record: result.record, issue: after, stop: true };
-            if (HARD_PAUSES.has(result.issue)) return result;
+            if (HARD_PAUSES.has(result.issue)) return skipDetail ? { ...result, stop: true } : result;
             if (result.passwordDialog || result.issue === "post_password" || after === "post_password") {
                 // A popup may already be closed; a same-tab modal can often be dismissed in place.
                 if (incremental && ready && after === "post_password") {
@@ -235,8 +242,15 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
                 }
                 if (!result.record?.password_post && !result.record?.card_preview) return { skipped: "post_password", batchEnd: index + 1 === current.length };
             }
-            const ambiguous = result.ambiguous || (incremental && current.indexOf(current[index]) !== current.lastIndexOf(current[index]));
-            return { ...result, pinned, batchEnd: index + 1 === current.length, ambiguous };
+            if (!skipDetail) return { ...result, pinned, batchEnd, ambiguous: result.ambiguous || duplicateHint };
+            const record = result.record;
+            const postUrl = kind === "post" && record?.url && officialActivityUrl(record.url, "post");
+            const postId = postUrl && postUrl.url.split("/").at(-1);
+            const identity = postId ? "post:" + postId : record?.independent_reply_id
+                ? "reply:" + record.independent_reply_id : record?.independent_comment_id
+                    ? "comment:" + record.independent_comment_id : position.identity;
+            return { ...result, window, identity, pinned, batchEnd,
+                ambiguous: result.ambiguous || (duplicateHint && !identity) };
         },
     };
 }

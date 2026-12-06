@@ -28,7 +28,6 @@ from hearts2line_cloud import BRANCH, COMMIT_URL, REPOSITORY, CloudServer, Cloud
 from hearts2line_cloud_sync import COLLECTION_IDLE_SECONDS, TOKEN_ENV, GitHubWriter, collect_online
 from hearts2line_data import Body, Event as Activity, Page, Store
 from hearts2line_sync import MEMBERS, account_scope, save
-from hearts2line_web import sync_panel
 from hearts2line_web_sync import LISTS, RESULTS, read_summary, write_summary, CheckSummary
 from hearts2line_worker import collection_worker
 from tests import test_hearts2line_cloud as reading_tests
@@ -269,7 +268,7 @@ class CloudSyncTests(TestCase):
 
     def collect(self, heads, selected):
         self.last_selection = selected
-        self.last_heads = dict(heads)
+        self.last_ranges = deepcopy(heads["ranges"])
         self.rounds += 1
         if self.before_return:
             self.before_return()
@@ -345,9 +344,9 @@ class CloudSyncTests(TestCase):
 
     def test_incremental_partial_upload_retry_and_reopen(self):
         self.refresh()
-        old_heads = {"ian:post": "post:1-91", "ian:comment": "reply:0-80001"}
-        self.cloud.state.pending_marks = old_heads.copy()
-        self.cloud.state._confirm_marks(FIRST)
+        old_ranges = {"ian:post": [[1, 2]], "ian:comment": [[3, 4]]}
+        self.cloud.state.pending_marks = old_ranges.copy()
+        self.cloud.state._confirm_marks(self.cloud.state.snapshot.manifest_sha256)
         posts = [dict(record("ian", "post"), url=f"https://weverse.io/hearts2hearts/artist/1-{90+i}")
                  for i in range(5)]
         reply = record("ian", "comment", parent=PARENT_BODY)
@@ -360,27 +359,32 @@ class CloudSyncTests(TestCase):
                 reason=["date_boundary", "incomplete", "confirmed_end", "confirmed_end"][i],
                 stop=["date_boundary", "page_budget", "confirmed_end", "confirmed_end"][i],
                 count=[5, 1, 0, 0][i]))
+        proof = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        added = [[proof, proof + 1000]]
+        self.report["batches"][0]["coverage"] = added
+        self.report["batches"][1]["coverage"] = added
+        original = self.cloud.state.snapshot
         self.remote.failure = True
         self.post()
         self.assertTrue(self.done()["pending"])
-        self.assertEqual(self.last_heads, old_heads)
-        self.assertEqual(self.cloud.state._marks(FIRST), old_heads)
+        self.assertEqual(self.last_ranges, old_ranges)
+        self.assertEqual(self.cloud.state._marks(original), old_ranges)
         self.remote.failure = False
         self.retry()
         self.assertEqual(self.done()["upload_status"], "saved")
         self.assertEqual(len(self.remote.commits), 1)
-        expected = {"ian:post": "post:1-90", "ian:comment": "reply:0-80001"}
-        self.assertEqual(self.cloud.state._marks(SECOND), expected)
+        expected = {key: value + added for key, value in old_ranges.items()}
+        self.assertEqual(self.cloud.state._marks(self.cloud.state.snapshot), expected)
         with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
-            self.assertEqual(fresh.state._marks(SECOND), expected)
-            self.assertEqual(fresh.state._marks(FIRST), {})
+            self.assertEqual(fresh.state._marks(self.cloud.state.snapshot), expected)
+            self.assertEqual(fresh.state._marks(original), {})
             self.assertEqual(fresh.state.check.latest.rows[1][-1], "覆盖未完成")
             self.assertIn("达到批次上限", fresh.state.check.latest.diagnostics[1])
         with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as reopened:
             reopened.state._refresh(None)
             reopened.state._check(reopened.state.snapshot)
             self.assertEqual(reopened.state.upload_status, "unchanged")
-            self.assertEqual(self.last_heads, expected)
+            self.assertEqual(self.last_ranges, expected)
             self.assertEqual(reopened.state.check.latest.rows[0][2], 5)
         self.assertEqual(len(self.remote.commits), 1)
 
@@ -561,181 +565,60 @@ class CloudSyncTests(TestCase):
         self.done()
         self.assertFalse(json.loads(request(self.port, "/check-progress")[2])["running"])
 
-    def test_selected_check_preserves_other_heads(self):
+    def test_selected_check_preserves_other_ranges(self):
         self.refresh()
         form = dict(token=self.cloud.token, generation=0)
         origin = "http://" + self.cloud.host
         self.assertEqual(request(self.port, "/sync", form=form, origin=origin)[0], 400)
         self.assertEqual(self.rounds, 0)
-        self.cloud.state.pending_marks = {"ian:post": "post:1-11"}
-        self.cloud.state._confirm_marks(FIRST)
+        self.cloud.state.pending_marks = {"ian:post": [[1, 2]]}
+        self.cloud.state._confirm_marks(self.cloud.state.snapshot.manifest_sha256)
         self.report = round_report()
         for row in self.report["rows"][:-1]:
             row["result"] = "not_selected"
-        self.report["batches"] = [dict(member="stella", kind="comment", count=0, head="reply:2-22", reason="checkpoint", stop="checkpoint")]
+        self.report["batches"] = [dict(member="stella", kind="comment", count=0, head="reply:2-22", reason="checkpoint", stop="checkpoint", coverage=[[1796083200000, 1796083201000]])]
         self.assertEqual(request(self.port, "/sync", form=dict(form, list="stella:comment"), origin=origin)[0], 303)
         self.done()
         self.assertEqual(self.last_selection, (("stella","comment"),))
-        self.assertEqual(self.cloud.state._marks(FIRST), {"ian:post":"post:1-11", "stella:comment":"reply:2-22"})
+        self.assertEqual(self.cloud.state._marks(self.cloud.state.snapshot),
+                         {"ian:post": [[1, 2]], "stella:comment": [[1796083200000, 1796083201000]]})
         page = request(self.port)[2]
         self.assertIn("已完成 1 / 1", page)
         self.assertIn("本次未选择", page)
         self.assertNotIn("重试加载", page)
         self.assertEqual(self.remote.commits, [])
 
-    @skipUnless(which("node"), "Node is needed for the offline incremental scanner")
-    def test_old_since_backfills_selected_lists_independently_after_interruptions(self):
-        now = datetime(2026, 12, 6, 10, tzinfo=timezone.utc)
-        old_heads = {"ian:post": "post:0-80003", "ian:comment": "reply:0-80002",
-                     "stella:post": "post:0-80004", "stella:comment": "reply:0-80012"}
-        mark_path = self.cloud.state.mark_path
-        old_marks = {"version": FIRST, "since": "2026-12-04", "heads": old_heads}
-        mark_path.write_text(json.dumps(old_marks), encoding="utf-8")
-        legacy_row = (0, 0, 0, 0, 0, "已覆盖至 12 月 4 日")
-        write_summary(self.summary, CheckSummary("complete", now, (legacy_row,) * 4))
-        scan = """
-import { scanIncrement } from './src/hearts2line_increment.mjs';
-import { readFileSync } from 'node:fs';
-const { fixtures, previous } = JSON.parse(readFileSync(0, 'utf8'));
-let reads = 0;
-const result = await scanIncrement({
-    open: async () => ({}),
-    read: async index => { reads++; return fixtures[index] || { end: true }; },
-}, 'comment', previous);
-console.log(JSON.stringify({ ...result, reads }));
-"""
-        calls = []
-        interruption = None
-
-        def collector(heads, *, selected):
-            (pair,) = selected
-            member, kind = pair
-            key = ":".join(pair)
-            base = 80002 if member == "ian" else 80012
-            old_reply = dict(record(member, kind), independent_reply_id=f"0-{base}")
-
-            def reply(delta, day, instant):
-                return dict(old_reply, independent_reply_id=f"0-{base + delta}", day=f"2026-12-{day}",
-                            instant=instant, body=f"虚构同帖回复 {delta}")
-
-            fixtures = [
-                dict(record=old_reply, batchEnd=True),
-                dict(record=reply(1, "03", "2026-12-03T23:59:00+08:00")),
-                dict(record=reply(2, "03", "2026-12-02T16:00:00Z"), batchEnd=True),
-                dict(record=reply(3, "02", "2026-12-02T23:59:00+08:00")),
-                dict(record=reply(4, "02", "2026-12-02T23:58:00+08:00"), batchEnd=True),
-            ]
-            if interruption == "tail_unverified":
-                fixtures[2:] = [dict(boundary=interruption)]
-            elif interruption:
-                fixtures[2:] = [dict(issue=interruption, stop=True)]
-            batch = json.loads(subprocess.run(
-                [which("node"), "--input-type=module", "-e", scan],
-                input=json.dumps({"fixtures": fixtures, "previous": heads.get(key)}),
-                capture_output=True, encoding="utf-8", check=True, timeout=5,
-            ).stdout)
-            if interruption == "rate_limited":
-                state._rate_limit("120")
-            records = batch["records"]
-            calls.append((pair, heads, batch))
-            rows = round_report()["rows"]
-            for row in rows:
-                row["result"] = "not_selected"
-            rows[LISTS.index(pair)].update(result=batch.get("issue", "no_eligible"),
-                                          errors=int("issue" in batch))
-            return {"records": records, "rows": rows, "batches": [
-                dict(member=member, kind=kind, count=len(records), reason=batch["reason"], head=batch["head"],
-                     stop=batch["stop"], skips=batch["skipReasons"], finished_at=now.isoformat())
-            ]}
-
-        def reopen_fixture():
-            fresh = CloudState(self.source, collector=collector, writer=self.cloud.state.writer,
-                               summary_path=self.summary, clock=lambda: now)
-            self.addCleanup(fresh.close)
-            fresh._refresh(None)
-            return fresh
-
-        def check(pair):
-            state.start_check(state.check.generation, (pair,))
-            deadline = monotonic() + 5
-            while state.status()["checking"] or state.status()["uploading"]:
-                self.assertLess(monotonic(), deadline)
-                sleep(.01)
-            self.assertIsNotNone(state.check.latest)
-            return state.check.latest.rows[LISTS.index(pair)]
-
-        ian, stella = LISTS[1], LISTS[3]
-        state = reopen_fixture()
-        panel = sync_panel("fixture", {}, state.check, cloud=True)
-        self.assertIn("覆盖至 12 月 3 日零点", panel)
-        self.assertIn("已覆盖至 12 月 4 日", panel)
-        self.assertIn("已完成 4 / 4", panel)
-
-        interruption = "page_budget_exhausted"
-        self.assertEqual(check(ian), (1, 0, 1, 0, 1, RESULTS[interruption]))
-        self.assertEqual(calls[-1][:2], (ian, {}))
-        self.assertEqual(json.loads(mark_path.read_text(encoding="utf-8")), old_marks)
-        self.assertNotIn(ian, state.recent_checks)
-
-        interruption = None
-        self.assertEqual(check(ian), (1, 0, 2, 0, 0, RESULTS["date_boundary"]))
-        self.assertEqual(calls[-1][2]["reads"], 5)
-        self.assertEqual(json.loads(mark_path.read_text(encoding="utf-8")), {
-            "version": self.remote.version, "since": "2026-12-03", "heads": {"ian:comment": old_heads["ian:comment"]},
-        })
-
-        state.close()
-        state = reopen_fixture()
-        interruption = "rate_limited"
-        self.assertEqual(check(stella), (2, 0, 0, 0, 1, RESULTS[interruption]))
-        self.assertEqual(calls[-1][:2], (stella, {"ian:comment": old_heads["ian:comment"]}))
-        self.assertNotIn(stella, state.recent_checks)
-        self.assertEqual(state._marks(self.remote.version), {"ian:comment": old_heads["ian:comment"]})
-        state.close()
-        state = reopen_fixture()
-        before = len(calls)
-        check(stella)
-        self.assertEqual(len(calls), before)
-
-        now += timedelta(seconds=120)
-        interruption = "tail_unverified"
-        self.assertEqual(check(stella), (0, 0, 2, 0, 1, RESULTS["incomplete"]))
-        self.assertNotIn(stella, state.recent_checks)
-        self.assertEqual(state._marks(self.remote.version), {"ian:comment": old_heads["ian:comment"]})
-
-        interruption = None
-        self.assertEqual(check(stella), (1, 0, 2, 0, 0, RESULTS["date_boundary"]))
-        self.assertEqual(state.upload_status, "saved")
-        self.assertEqual(calls[-1][2]["reads"], 5)
-        self.assertEqual(state._marks(self.remote.version), {key: old_heads[key] for key in ("ian:comment", "stella:comment")})
-        with state.lock:
-            replies = state.snapshot.store.db.execute(
-                "SELECT platform_event_id FROM events WHERE kind='reply' AND platform_event_id IS NOT NULL ORDER BY platform_event_id"
-            ).fetchall()
-            self.assertEqual([row[0] for row in replies], [
-                "0-80002", "0-80003", "0-80004", "0-80012", "0-80013", "0-80014",
-            ])
-
-        before = len(calls)
-        self.assertEqual(check(stella), (0, 0, 0, 0, 0, RESULTS["date_boundary"]))
-        self.assertEqual(len(calls), before)
-        now += timedelta(seconds=60)
-        for pair in (stella, ian):
-            self.assertEqual(check(pair), (0, 0, 1, 0, 0, RESULTS["checkpoint"]))
-            self.assertEqual(calls[-1][2]["reads"], 1)
+    def test_migrates_matching_legacy_archive_without_inventing_missing_ranges(self):
+        self.refresh()
+        state = self.cloud.state
+        snapshot = state.snapshot
+        raw = {"version": FIRST, "since": "2026-12-03", "heads": {
+            "ian:comment": "reply:0-80002", "stella:comment": "reply:0-99999",
+            "ian:post": "reply:0-80002",
+        }}
+        state.mark_path.write_text(json.dumps(raw), encoding="utf-8")
+        expected_start = int(datetime.fromisoformat("2026-12-03T00:00:00+08:00").timestamp() * 1000)
+        row = snapshot.store.db.execute("SELECT earliest_utc FROM events WHERE platform_event_id='0-80002'").fetchone()
+        expected_end = int(datetime.fromisoformat(row[0]).timestamp() * 1000)
+        self.assertEqual(state._marks(snapshot), {"ian:comment": [[expected_start, expected_end]]})
+        raw["since"] = "2026-12-04"
+        state.mark_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(state._marks(snapshot), {})
 
     def test_worker_pipe_has_no_database_or_github_credential(self):
-        update = worker_progress("ian", "comment", "restore", 12)
+        update = worker_progress("ian", "comment", "restore", 125, 42)
+        window = {"cutoff": 1, "until": 5, "ranges": {"ian:comment": [[2, 4]]}}
         worker = ScriptedWorker([(1, update), (1, dict(round_report(pause_at=0), batches=[])), (0, None)], status=2)
         updates = []
         with patch.dict(os.environ, {TOKEN_ENV: FAKE_KEY, "HEARTS2LINE_NODE": "fixture-node"}, clear=True):
-            report = collect_online(progress=updates.append, worker=worker.start, clock=worker.clock)
+            report = collect_online(window, progress=updates.append, worker=worker.start, clock=worker.clock)
         self.assertEqual(report["rows"][0]["result"], "login_required")
         self.assertEqual(updates[0], update["progress"])
         self.assertEqual(updates[1]["stage"], "closing")
         self.assertEqual(worker.command[-2:], ["sync", "--cloud"])
         self.assertNotIn("--database", worker.command)
         self.assertNotIn(TOKEN_ENV, worker.environment)
+        self.assertEqual(json.loads(worker.environment["HEARTS2LINE_SCAN_WINDOW"]), window)
 
     def test_slow_worker_keeps_running_while_cards_and_restore_batches_advance(self):
         updates = []
@@ -758,9 +641,9 @@ console.log(JSON.stringify({ ...result, reads }));
 
     def test_stalled_worker_restores_check_control_and_never_advances_marks(self):
         self.refresh()
-        old = {"ian:comment": "comment:1-11"}
+        old = {"ian:comment": [[1, 2]]}
         self.cloud.state.pending_marks = old.copy()
-        self.cloud.state._confirm_marks(FIRST)
+        self.cloud.state._confirm_marks(self.cloud.state.snapshot.manifest_sha256)
         marks = self.cloud.state.mark_path.read_bytes()
         same = worker_progress("ian", "comment", "restore", 4, 2)
         worker = ScriptedWorker([
@@ -788,7 +671,7 @@ console.log(JSON.stringify({ ...result, reads }));
         self.cloud.state.collector = self.collect
         self.assertEqual(self.post(), 303)
         self.assertFalse(self.done()["pending"])
-        self.assertEqual(self.last_heads, old)
+        self.assertEqual(self.last_ranges, old)
         self.assertEqual(self.cloud.state.check.latest.state, "complete")
 
     def test_cloud_summary_is_separate_and_available_on_reopen(self):
