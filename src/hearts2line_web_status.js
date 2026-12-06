@@ -6,6 +6,7 @@ async function checkStatus() {
         if (response.ok) {
             const status = await response.json();
             if (!status.running) {
+                window.hearts2lineReading?.save();
                 window.location.reload();
                 return;
             }

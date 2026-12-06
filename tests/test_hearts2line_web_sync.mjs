@@ -59,8 +59,8 @@ try {
     await first.getByRole("link", { name: "下一页" }).click();
     await first.goto(address);
     await first.locator(".more-filters summary").click();
-    await first.locator('[name="member"]').selectOption("ian");
-    await first.locator('[name="kind"]').selectOption("post");
+    await first.locator('input[name="member"][value="ian"]').check();
+    await first.locator('input[name="kind"][value="post"]').check();
     await first.getByRole("searchbox").fill("中文");
     await Promise.all([
         first.waitForURL(url => url.searchParams.get("member") === "ian"),
@@ -103,7 +103,7 @@ try {
         assert.equal(search.get("q"), "中文");
         assert.equal(await page.locator("[data-total]").getAttribute("data-total"), "2");
         assert.equal(await page.getByRole("searchbox").inputValue(), "中文");
-        assert.equal(await page.locator('[name="member"]').inputValue(), "ian");
+        assert.equal(await page.locator('[name="member"]:checked').inputValue(), "ian");
         assert.equal(await page.locator('[data-check-outcome="complete"]').textContent(), "全部完成");
         const rows = page.locator("[data-sync-list]");
         assert.equal(await rows.first().isVisible(), page === first);

@@ -74,7 +74,7 @@ async function checkNotebook(page) {
   assert.equal(await grouped.count(), 1);
   assert.deepEqual(await grouped.locator(".entry").evaluateAll(entries => entries.map(({ dataset }) => [dataset.member, dataset.kind])),
     [["ian", "post"], ["stella", "comment"], ["ian", "reply"], ["stella", "reply"]]);
-  assert.deepEqual(await grouped.locator(".event-time").allTextContents(), [
+  assert.deepEqual(await grouped.locator(".card").evaluateAll(cards => cards.map(card => [card.querySelector(".event-date")?.textContent, card.querySelector(".event-time").textContent].join(" · "))), [
     "2026-12-02 · 09:10", "2026-12-04 · 仅日期", "2026-12-04 · 20:22", "2026-12-05 · 09:14",
   ]);
   assert.deepEqual(await grouped.locator("blockquote").allTextContents(), [
@@ -91,10 +91,10 @@ async function checkNotebook(page) {
   assert.equal(await cards.filter({ hasText: "窗口外样本" }).count(), 0);
 
   assert.deepEqual(await reply.evaluate(card => Array.from(card.children, child => child.className || child.tagName)),
-    ["HEADER", "context-quote", "artist-copy"]);
+    ["kind", "entry-head", "entry-stamp", "context-quote", "artist-copy", "official-links"]);
   assert.equal(await reply.getByRole("heading", { name: "Stella" }).isVisible(), true);
   assert.equal(await quote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
-  assert.equal(await quote.getByText("仅存部分原文", { exact: true }).isVisible(), true);
+  assert.equal(await quote.getByText("仅存部分原文", { exact: true }).count(), 0);
   assert.equal(await quote.locator(".body-copy").textContent(), "어제 책은 어디서 읽었어요?\n是在窗边吗？ 🌿");
   assert.equal(await reply.locator(".artist-copy .body-copy").textContent(),
     "맞아요, 창가에 앉아서 읽었어요! 📖\n中文书签也夹进去了。\nOne page at a time ☁️");
@@ -124,15 +124,49 @@ async function checkNotebook(page) {
   assert.ok(await media.evaluateAll(links => links.every(link => link.target === "_blank")));
   assert.equal(await cards.filter({ has: page.locator(".media-only") }).locator(".artist-copy").count(), 0);
 
-  for (const width of [1280, 390]) {
+  for (const width of [1320, 390, 320]) {
     await page.setViewportSize({ width, height: 780 });
     const layout = await page.evaluate(() => ({
       width: document.documentElement.scrollWidth,
       clipped: [...document.querySelectorAll(".card")].some(card => card.scrollWidth > card.clientWidth),
+      timeAtTopRight: [...document.querySelectorAll(".card:not([hidden])")].every(card => {
+        const stamp = card.querySelector(":scope > .entry-stamp").getBoundingClientRect();
+        const rect = card.getBoundingClientRect();
+        const badge = card.querySelector(":scope > .kind");
+        const label = badge.getBoundingClientRect();
+        const quote = card.querySelector(":scope > .context-quote");
+        const expected = { post: "帖子", comment: "评论", reply: "回复" };
+        return stamp.height > 0 && Math.abs(stamp.right - rect.right) < 1
+          && label.width > 0 && badge.textContent === expected[card.dataset.kind]
+          && Math.abs(stamp.top - label.top) < 1 && label.right <= stamp.left
+          && (!quote || quote.getBoundingClientRect().top >= Math.max(stamp.bottom, label.bottom));
+      }),
+      originalsAtRight: [...document.querySelectorAll(".official-originals")].every(group =>
+        Math.abs(group.getBoundingClientRect().right - group.closest(".card").getBoundingClientRect().right) < 1),
+      discussionLinksAtRight: [...document.querySelectorAll(
+        '.card:is([data-kind="reply"], [data-kind="comment"]) > .official-links, .context-links'
+      )].filter(group => group.getBoundingClientRect().width > 0).every(group => {
+        const last = [...group.querySelectorAll("a.official")].at(-1);
+        return Math.abs(last.getBoundingClientRect().right - group.getBoundingClientRect().right) < 1;
+      }),
+      readingScale: [
+        ...[...document.querySelectorAll(".artist-copy .body-copy")].map(node => [node, "16px"]),
+        ...[...document.querySelectorAll(".context-quote .body-copy")].map(node => [node, "14px"]),
+        ...[...document.querySelectorAll(".card .kind, .event-time")].map(node => [node, "12px"]),
+        ...[...document.querySelectorAll("a.official")].map(node => [node, "13px"]),
+      ].every(([node, size]) => getComputedStyle(node).fontSize === size),
+      roundedDayButtons: [...document.querySelectorAll(".day-controls button")].every(button =>
+        getComputedStyle(button).borderTopLeftRadius === getComputedStyle(document.querySelector(".chip span")).borderTopLeftRadius
+        && button.getBoundingClientRect().height >= 44),
       ian: getComputedStyle(document.querySelector('[data-member="ian"] h3')).color,
       stella: getComputedStyle(document.querySelector('[data-member="stella"] h3')).color,
     }));
     assert.ok(layout.width <= width && !layout.clipped);
+    assert.equal(layout.timeAtTopRight, true);
+    assert.equal(layout.originalsAtRight, true);
+    assert.equal(layout.discussionLinksAtRight, true);
+    assert.equal(layout.readingScale, true);
+    assert.equal(layout.roundedDayButtons, true);
     assert.notEqual(layout.ian, layout.stella);
   }
   await page.setViewportSize({ width: 900, height: 710 });
@@ -223,11 +257,12 @@ async function checkSearch(page, home) {
   await full.locator("summary").press("Enter");
   assert.ok((await full.locator(".body-copy").textContent()).startsWith("长文开头\n"));
   assert.ok((await full.locator(".body-copy").textContent()).endsWith("长文结尾"));
-  assert.equal(await page.getByText("仅存部分原文", { exact: true }).count(), 1);
+  assert.equal(await page.getByText("仅存部分原文", { exact: true }).count(), 0);
+  assert.equal(await full.locator(".body-copy").evaluate(node => getComputedStyle(node).fontSize), "16px");
   await clear.click();
   assert.equal(new URL(page.url()).searchParams.has("q"), false);
-  assert.equal(await page.locator('[name="member"]').inputValue(), "ian");
-  assert.equal(await page.locator('[name="kind"]').inputValue(), "post");
+  assert.equal(await page.locator('[name="member"]:checked').inputValue(), "ian");
+  assert.equal(await page.locator('[name="kind"]:checked').inputValue(), "post");
 
   const noHit = new URL(home);
   for (const onlyInContext of ["是在窗边吗", "窗边的小手记"]) {
@@ -267,7 +302,7 @@ async function checkGroupedLayout(page, home) {
   async function geometry(wide) {
     const layout = await page.evaluate(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
-      return { header: rect(".top"), panel: rect(".sync-panel"), reading: rect(".reading-column"),
+      return { header: rect(".top"), exit: rect(".exit-form"), body: document.body.clientWidth, panel: rect(".sync-panel"), reading: rect(".reading-column"),
         width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth };
     });
     assert.ok(layout.scrollWidth <= layout.width);
@@ -275,13 +310,22 @@ async function checkGroupedLayout(page, home) {
     assert.equal(await heading.count(), 1);
     assert.equal(await page.locator(".top h1").textContent(), "动态手记");
     assert.equal(await page.locator(".top").getByRole("button", { name: "退出服务" }).isVisible(), true);
+    assert.equal(await page.locator(".top .identity p").textContent(), "Ian & Stella");
+    assert.equal(await page.locator(".top .wordmark").textContent(), "Hearts2Line");
+    assert.equal(await page.locator(".top .site-graphic i").count(), 3);
+    assert.equal(await page.locator(".top .site-graphic").isVisible(), true);
     if (wide) {
       assert.ok(layout.panel.right < layout.reading.left);
-      assert.equal(layout.panel.width, layout.header.width);
+      assert.equal(layout.header.width, layout.panel.width);
       assert.equal(layout.reading.top, layout.header.top);
+      assert.ok(Math.abs(layout.header.height - layout.header.width * 1.08) < 1);
+      assert.ok(layout.exit.left < layout.header.left + 20 && layout.exit.bottom > layout.header.bottom - 20);
     } else {
       assert.ok(layout.panel.bottom <= layout.reading.top);
       assert.equal(layout.panel.left, layout.reading.left);
+      assert.equal(layout.header.height, 130);
+      assert.ok(layout.exit.top < layout.header.top + 10 && layout.exit.right > layout.header.right - 15);
+      if (layout.width <= 640) assert.equal(layout.header.width, layout.body);
     }
     assert.equal(await details.evaluate(node => node.open), wide);
   }
@@ -298,7 +342,11 @@ async function checkGroupedLayout(page, home) {
   await page.locator(".timeline-day").first().evaluate(day => scrollTo(0, scrollY + day.getBoundingClientRect().top + 90));
   assert.equal(await page.locator(".day-heading").first().evaluate(node => node.getBoundingClientRect().top), 0);
 
-  await page.setViewportSize({ width: 408, height: 1280 });
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto(home);
+  await geometry(false);
+
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(home);
   await geometry(false);
   if (screenshots) await page.screenshot({ path: join(screenshots, "hearts2line-grouped-narrow.png") });
@@ -361,37 +409,53 @@ async function checkReplyReading(browser) {
       const unknown = card("Stella 回复部分存档").locator(".context-quote");
       const stellaQuote = stella.locator(".context-quote");
       const color = element => element.evaluate(node => getComputedStyle(node).backgroundColor);
-      const ianBlue = "rgb(234, 243, 255)";
-      const stellaPink = "rgb(252, 236, 242)";
-      const gray = "rgb(241, 240, 238)";
+      const ianBlue = "rgb(238, 243, 252)";
+      const stellaPink = "rgb(252, 238, 243)";
+      const gray = "rgb(244, 242, 238)";
       assert.deepEqual(await buttons(mixed).allTextContents(), ["收起 Ian", "收起 Stella"]);
       assert.deepEqual(await buttons(solo).allTextContents(), ["收起 Ian"]);
       assert.deepEqual(await stella.evaluate(node => [...node.children].map(child => child.tagName)),
-        ["HEADER", "SECTION", "DIV", "DIV"]);
+        ["SPAN", "HEADER", "DIV", "SECTION", "DIV", "DIV"]);
       assert.equal(await stellaQuote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
       assert.equal(await stellaQuote.locator(".context-meta").textContent(), "Ian 2026-12-05 · 09:00");
       assert.ok((await stellaQuote.locator(".body-copy").textContent()).startsWith("长文开头\n"));
       assert.ok((await stellaQuote.locator(".body-copy").textContent()).endsWith("长文结尾"));
       assert.equal(await stellaQuote.locator(".body-copy").evaluate(node => getComputedStyle(node).whiteSpace), "pre-wrap");
+      const clamp = stellaQuote.getByRole("button", { name: "展开", exact: true });
+      await clamp.waitFor();
+      const closedHeight = (await stellaQuote.boundingBox()).height;
+      await clamp.click();
+      assert.ok((await stellaQuote.boundingBox()).height > closedHeight);
+      await stellaQuote.getByRole("button", { name: "收起", exact: true }).click();
+      assert.equal((await stellaQuote.boundingBox()).height, closedHeight);
       const original = "https://weverse.io/hearts2hearts/fanpost/0-510/comment/0-511";
-      assert.equal(await stellaQuote.getByRole("link").getAttribute("href"), original);
+      assert.equal(await stella.getByRole("link", { name: "在 Weverse 查看被回复的原评论" }).getAttribute("href"), original);
       assert.equal(await stella.getByRole("link", { name: "在 Weverse 查看回复" }).getAttribute("href"), original + "?anchor=0-516");
-      assert.equal(await color(stella), stellaPink);
+      const rail = entry => entry.evaluate(node => {
+        const stripe = getComputedStyle(node, "::before");
+        assertRailGeometry(stripe);
+        return stripe.backgroundColor;
+
+        function assertRailGeometry(style) {
+          if (style.inlineSize !== "3px" || style.insetBlockStart !== "2px" || style.insetBlockEnd !== "2px") {
+            throw new Error("Expected a 3px strip inset 2px at each end");
+          }
+        }
+      });
+      assert.equal(await rail(stella), "rgb(194, 65, 107)");
       assert.equal(await color(stellaQuote), ianBlue);
-      assert.equal(await color(ian), ianBlue);
+      assert.equal(await rail(ian), "rgb(47, 95, 191)");
       assert.equal(await color(ian.locator(".context-quote")), stellaPink);
-      assert.equal(await ian.locator(".context-meta strong").textContent(), "Stella");
-      assert.equal(await color(fan), gray);
+      assert.equal(await ian.locator(".context-author").textContent(), "Stella");
+      assert.equal(await rail(fan), "rgb(33, 31, 29)");
       const fanQuote = card("Ian 回复粉丝").locator(".context-quote");
       assert.equal(await color(fanQuote), gray);
-      assert.equal(await fanQuote.locator(".context-meta strong").textContent(), "虚构粉丝");
+      assert.equal(await fanQuote.locator(".context-author").textContent(), "虚构粉丝");
       assert.equal(await color(unknown), gray);
-      assert.equal(await unknown.getByText("作者未知").isVisible(), true);
-      assert.equal(await unknown.getByText("时间未知").isVisible(), true);
-      assert.equal(await unknown.getByText("仅存部分原文").isVisible(), true);
+      assert.equal(await unknown.locator(".context-meta").count(), 0);
       assert.equal(await unknown.locator(".body-copy").textContent(), "仅存开头\n仅存结尾");
       const undated = card("Ian 单独回复").locator(".context-quote");
-      assert.equal(await undated.locator(".context-meta").textContent(), "Stella 时间未知");
+      assert.equal(await undated.locator(".context-meta").textContent(), "Stella");
       assert.equal(await undated.locator(".body-copy").textContent(), "Stella 未存时间的评论");
 
       const root = stella.locator("..").locator(".thread-root");
@@ -412,7 +476,7 @@ async function checkReplyReading(browser) {
           assert.equal(await summary.count(), 0);
         }
         assert.equal(await quote.isVisible(), true);
-        assert.equal(await quote.locator(".context-meta strong").textContent(), author);
+        assert.equal(await quote.locator(".context-author").textContent(), author);
         assert.equal(await color(quote), background);
         if (cloud) {
           await summary.click();
@@ -466,19 +530,101 @@ async function checkReplyReading(browser) {
       assert.equal(await stella.isVisible(), true);
       assert.equal(await solo.locator(".card").isVisible(), true);
 
-      await page.locator('[name="member"]').selectOption("stella");
+      await page.locator('input[name="member"][value="stella"]').check();
       await page.getByRole("searchbox").fill("片段찾기 %_ 📖");
       await page.getByRole("button", { name: "搜索", exact: true }).click();
+      await button(mixed, "收起 Stella").waitFor();
       assert.deepEqual(await buttons(mixed).allTextContents(), ["收起 Stella"]);
       assert.equal(await solo.count(), 0);
       assert.equal(await stellaQuote.locator("details").count(), 0);
       assert.ok((await stellaQuote.locator(".body-copy").textContent()).endsWith("长文结尾"));
       assert.equal(await stellaQuote.locator("mark").count(), 2);
-      assert.equal(await stellaQuote.getByRole("link").getAttribute("href"), original);
+      assert.equal(await stella.getByRole("link", { name: "在 Weverse 查看被回复的原评论" }).getAttribute("href"), original);
       await button(mixed, "收起 Stella").click();
       assert.equal(await stella.locator("..").isVisible(), false);
       assert.equal(await button(mixed, "展开 Stella").isVisible(), true);
     }
+    const noScript = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const html = await noScript.newPage();
+      await html.goto(urls[1]);
+      const quote = html.locator(".card .context-quote .body-copy").filter({ hasText: "长文开头" });
+      assert.equal(await quote.evaluate(node => node.scrollHeight <= node.clientHeight + 1), true);
+      await html.locator('input[name="member"][value="stella"]').check();
+      await html.getByRole("button", { name: "搜索", exact: true }).click();
+      assert.equal(new URL(html.url()).searchParams.get("member"), "stella");
+      assert.ok(await html.locator(".card").count());
+    } finally {
+      await noScript.close();
+    }
+
+    await page.setViewportSize({ width: 390, height: 400 });
+    for (const reducedMotion of ["no-preference", "reduce"]) {
+      await page.emulateMedia({ reducedMotion });
+      await page.goto(urls[1]);
+      const day = page.locator(".timeline-day").first();
+      const id = await day.locator(".card").evaluateAll(cards => cards.find((card, index) =>
+        card.dataset.member !== "ian" && cards.slice(0, index).some(earlier => earlier.dataset.member === "ian")).id);
+      const anchor = page.locator("#" + id);
+      const button = day.getByRole("button", { name: /^(收起|展开) Ian$/ });
+      const top = () => anchor.evaluate(card => card.getBoundingClientRect().top);
+      await anchor.evaluate(card => scrollTo(0, scrollY + card.getBoundingClientRect().top - 60));
+      const before = await top();
+      const requestsBefore = requests.length;
+      await button.evaluate(node => node.click());
+      assert.ok(Math.abs(await top() - before) <= 2);
+      if (reducedMotion === "reduce") {
+        assert.equal(await page.locator(".card").evaluateAll(cards => cards.some(card => card.getAnimations().length)), false);
+      }
+      await button.evaluate(node => node.click());
+      assert.ok(Math.abs(await top() - before) <= 2);
+      assert.equal(await page.locator(".card[style]").count(), 0);
+      assert.equal(requests.length, requestsBefore);
+    }
+
+    await page.goto(urls[1]);
+    await page.evaluate(() => scrollTo(0, 600));
+    const shortcut = page.getByRole("button", { name: "搜索正文" });
+    await shortcut.waitFor();
+    const saved = await page.evaluate(() => scrollY);
+    await shortcut.click();
+    await page.getByRole("searchbox").fill("Stella");
+    await page.getByRole("searchbox").press("Enter");
+    await page.getByRole("link", { name: "清空搜索" }).click();
+    await page.waitForFunction(top => Math.abs(scrollY - top) <= 2, saved);
+    assert.equal(page.url(), urls[1]);
+    await page.evaluate(() => scrollTo(0, 0));
+    await shortcut.waitFor({ state: "hidden" });
+    for (const snapshot of [false, true]) {
+      const home = urls[1] + "?size=20";
+      const statusUrl = new URL(snapshot ? "/__health" : "/check-progress", home).href;
+      let pageLoads = 0;
+      let ready = false;
+      await page.route(home, async route => {
+        if (++pageLoads !== 1) return route.continue();
+        const response = await route.fetch();
+        const html = await response.text();
+        const running = snapshot
+          ? html.replace("<body data-cloud>", "<body data-cloud data-snapshot-loading>")
+          : html.replace("</head>", '<script defer src="/sync-status.js"></script></head>')
+              .replace("</body>", '<p id="check-progress" role="status">虚构检查</p></body>');
+        await route.fulfill({ response, body: running });
+      });
+      await page.route(statusUrl, route => route.fulfill({
+        json: snapshot ? { loading: !ready } : { running: !ready, text: "虚构检查" },
+      }));
+      await page.goto(home);
+      await page.evaluate(() => scrollTo(0, 600));
+      const top = await page.evaluate(() => scrollY);
+      assert.ok(top > 0);
+      ready = true;
+      await page.waitForEvent("load");
+      await page.waitForFunction(savedTop => Math.abs(scrollY - savedTop) <= 2, top);
+      assert.equal(pageLoads, 2);
+      await page.unroute(home);
+      await page.unroute(statusUrl);
+    }
+
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
   } finally {
@@ -561,8 +707,8 @@ try {
 
   await page.goto(url);
   await openFilters();
-  await page.locator('[name="member"]').selectOption("ian");
-  await page.locator('[name="kind"]').selectOption("comment");
+  await page.locator('input[name="member"][value="ian"]').check();
+  await page.locator('input[name="kind"][value="comment"]').check();
   await page.locator('[name="start"]').fill("2026-12-01");
   await page.locator('[name="end"]').fill("2026-12-01");
   await apply();
@@ -587,16 +733,16 @@ try {
     await checkReplyReading(browser);
     await page.goto(url);
     await openFilters();
-    await page.locator('[name="member"]').selectOption("stella");
-    await page.locator('[name="kind"]').selectOption("comment");
+    await page.locator('input[name="member"][value="stella"]').check();
+    await page.locator('input[name="kind"][value="comment"]').check();
     await page.locator('[name="end"]').fill("2026-12-01");
     await apply();
     assert.equal(await count(), 0);
     assert.equal(await page.getByText("没有符合筛选条件的动态。").isVisible(), true);
   } else {
     await openFilters();
-    await page.locator('[name="member"]').selectOption(baseline.matched.member);
-    await page.locator('[name="kind"]').selectOption(baseline.matched.kind);
+    await page.locator(`input[name="member"][value="${baseline.matched.member}"]`).check();
+    await page.locator(`input[name="kind"][value="${baseline.matched.kind}"]`).check();
     await page.locator('[name="start"]').fill(baseline.matched.day);
     await page.locator('[name="end"]').fill(baseline.matched.day);
     await apply();

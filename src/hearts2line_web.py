@@ -69,14 +69,22 @@ def option(value, label, selected):
     return f'<option value="{escape(value)}"{flag}>{escape(label)}</option>'
 
 
-def filter_form(form, members):
+def radio_group(name, label, choices, selected):
+    chips = "".join(
+        f'<label class="chip"><input type="radio" name="{name}" value="{escape(key)}"'
+        f'{" checked" if key == selected else ""}><span>{escape(title)}</span></label>'
+        for key, title in choices.items())
+    if selected not in choices:
+        chips += f'<input type="radio" name="{name}" value="{escape(selected)}" checked hidden>'
+    return f'<div class="chip-group" role="radiogroup" aria-label="{label}">{chips}</div>'
+
+
+def filter_form(form):
     def value(name):
         return escape(form[name])
-    member_options = option("", "全部成员", form["member"]) + "".join(
-        option(key, label, form["member"]) for key, label in members.items())
-    kind_options = option("", "全部类型", form["kind"]) + "".join(
-        option(key, label, form["kind"]) for key, label in KINDS.items())
-    sizes = "".join(option(str(size), f"{size} 组", form["size"]) for size in PAGE_SIZES)
+    members = radio_group("member", "成员", {"": "全部成员", **MEMBERS}, form["member"])
+    kinds = radio_group("kind", "类型", {"": "全部类型", **KINDS}, form["kind"])
+    sizes = "".join(option(str(size), f"{size} 个讨论", form["size"]) for size in PAGE_SIZES)
     active = sum(bool(form[key]) for key in ("kind", "start", "end")) + (form["size"] != "10")
     filter_label = f"更多筛选 · {active} 项已启用" if active else "更多筛选"
     clear = ""
@@ -92,14 +100,14 @@ def filter_form(form, members):
     <form id="reader-search" class="filters" role="search" action="/" method="get"{searching}>
       <div class="search-row">
         <label class="search-query"><span class="sr-only">搜索正文</span><input type="search" name="q" value="{value('q')}" placeholder="搜索原文"></label>
-        <label><span class="sr-only">成员</span><select name="member">{member_options}</select></label>
+        {members}
         <button class="primary" type="submit">搜索</button>
       </div>
       <div class="filter-tools">
         <details class="more-filters">
           <summary>{filter_label}</summary>
           <div class="filter-fields">
-            <label>类型<select name="kind">{kind_options}</select></label>
+            <div class="kind-filter"><span>类型</span>{kinds}</div>
             <label>起始日期<input type="date" name="start" value="{value('start')}"></label>
             <label>结束日期<input type="date" name="end" value="{value('end')}"></label>
             <label>每页<select name="size">{sizes}</select></label>
@@ -109,7 +117,7 @@ def filter_form(form, members):
         {reset}{clear}
       </div>
     </form>
-    <button class="search-shortcut quiet" type="button" hidden>搜索正文</button>"""
+    <button class="search-shortcut quiet" type="button">搜索正文</button>"""
 
 
 def reader_url(form, *, omit=()):
@@ -215,18 +223,20 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
     return f'<aside class="sync-panel" aria-label="检查新动态" tabindex="0">{form}{status}</aside>'
 
 
-def layout(inner, token, panel, *, cloud=False, loading=False, cloud_checks=False, quit_action="/quit"):
+def layout(inner, token, panel, *, cloud=False, loading=False, snapshot_loading=False, cloud_checks=False, quit_action="/quit"):
     since = min(CHECK_SINCE, WINDOW_START.date()) if cloud else WINDOW_START.date()
     mode = "云端阅读" if cloud_checks else "云端只读" if cloud else "本地只读"
     title = f" · {mode}" if cloud else ""
     reader_mode = ' data-cloud' if cloud else ''
+    if snapshot_loading:
+        reader_mode += ' data-snapshot-loading'
     reload_page = '<meta http-equiv="refresh" content="1">' if loading else ''
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hearts2Line · 动态手记{title}</title><link rel="stylesheet" href="/reading.css"><link rel="icon" href="/favicon.ico">
 <script defer src="/reading.js"></script>{reload_page}
 </head><body{reader_mode}><a class="skip" href="#reading">跳到时间线</a>
-<main class="workspace"><div class="site-column">
+<main class="workspace"><div class="side-column">
 <header class="top"><div class="identity"><p>Ian &amp; Stella</p>
 <h1 class="sr-only">动态手记</h1><a class="wordmark" href="/">Hearts<span>2</span>Line</a></div>
 <span class="site-graphic" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -244,18 +254,17 @@ def marked_text(text, query):
 def body_html(row, query="", *, excerpt=True):
     status = row["body_status"]
     if row["body_text"] is not None and status != "empty":
-        note = '<span class="note">仅存部分原文</span>' if status == "truncated" else ""
         text = row["body_text"]
-        full = f'<div class="body-copy">{marked_text(text, query)}</div>'
+        full = f'<div class="body-copy" lang="ko">{marked_text(text, query)}</div>'
         hit = text.find(query) if query else -1
         if not excerpt or hit < 0 or len(text) <= SNIPPET_THRESHOLD:
-            return note + full
+            return full
         start = max(0, hit - SNIPPET_CONTEXT)
         end = min(len(text), hit + len(query) + SNIPPET_CONTEXT)
         if start == 0 and end == len(text):
-            return note + full
+            return full
         snippet = marked_text(text[start:end], query)
-        return (f'{note}<div class="body-copy hit-excerpt">{"…" if start else ""}{snippet}'
+        return (f'<div class="body-copy hit-excerpt" lang="ko">{"…" if start else ""}{snippet}'
                 f'{"…" if end < len(text) else ""}</div>'
                 f'<details class="search-full"><summary>展开已存正文</summary>{full}</details>')
     text = "无正文" if status == "empty" else "本地暂无正文"
@@ -274,7 +283,8 @@ def event_time_html(row, show_date, *, day_only="仅日期"):
     day, clock = event_date(row)
     time_html = f'<time datetime="{clock}">{clock}</time>' if clock else day_only
     if show_date:
-        time_html = f'<time datetime="{day.isoformat()}">{day.isoformat()}</time> · {time_html}'
+        date_html = f'<time datetime="{day.isoformat()}">{day.isoformat()}</time>'
+        time_html = f"{date_html} · {time_html}" if time_html else date_html
     if not clock and row["observed_offset_minutes"] != SINGAPORE.utcoffset(None).total_seconds() / 60:
         time_html += f' · 原记录 {escape(row["observed_date"])}'
     return time_html
@@ -294,19 +304,26 @@ def official_link(url, label):
             f'rel="noopener noreferrer">{escape(label)}</a>')
 
 
-def context_quote(item, url, label, missing, *, level, link_label, when="", query="", collapsible=False):
+def context_quote(item, url, label, missing, *, level, link_label, when="", query="",
+                  collapsible=False, show_unknown_author=True):
     member = (item["member_key"] or "") if item else ""
-    author = (item["display_name"] or "作者未知") if item else "作者未知"
+    author = item["display_name"] if item else None
+    if not author and show_unknown_author:
+        author = "作者未知"
     member_attr = f' data-member="{escape(member)}"'
-    time_html = f' <span class="context-time">{when}</span>' if when else ""
+    time_html = f'<span class="context-time">{when}</span>' if when else ""
     if item is not None and item["body_status"] != "unknown":
         content = f'<blockquote>{body_html(item, query, excerpt=False)}</blockquote>'
     else:
         content = f'<p class="muted">{missing}</p>'
-    link = official_link(url, link_label)
+    link = f'<div class="context-links">{official_link(url, link_label)}</div>' if url else ""
+    unknown = ' is-unknown' if author == "作者未知" else ""
+    author_html = f'<span class="context-author{unknown}">{escape(author)}</span>' if author else ""
+    meta = " ".join(part for part in (author_html, time_html) if part)
+    meta_html = f'<div class="context-meta">{meta}</div>' if meta else ""
     quote = (f'<section class="context-quote"{member_attr}>'
              f'<h{level} class="context-label">{label}</h{level}>'
-             f'<div class="context-meta"><strong>{escape(author)}</strong>{time_html}</div>'
+             f'{meta_html}'
              f'{content}{link}</section>')
     if collapsible:
         return f'<details class="context-details"{member_attr}><summary>{label}</summary>{quote}</details>'
@@ -325,13 +342,14 @@ def parent_quote(store, row, scope, event_url, query):
                 parent_url = url
                 break
 
-    when = "时间未知"
+    when = ""
     if parent and parent["earliest_utc"]:
-        when = event_time_html(parent, True, day_only=when)
+        when = event_time_html(parent, True, day_only="")
     elif parent and parent["observed_date"]:
-        when = f'原记录 {escape(parent["observed_date"])} · {when}'
-    quote = context_quote(parent, parent_url, "被回复的原评论", "本地暂无被回复的原评论。",
-                          level=4, link_label="在 Weverse 查看被回复的原评论", when=when, query=query)
+        when = f'原记录 {escape(parent["observed_date"])}'
+    quote = context_quote(parent, None, "被回复的原评论", "本地暂无被回复的原评论。",
+                          level=4, link_label="在 Weverse 查看被回复的原评论", when=when, query=query,
+                          show_unknown_author=False)
     return quote, parent_url
 
 
@@ -353,39 +371,54 @@ def root_quote(store, rows, *, cloud):
     missing = "本地暂无原帖上文。" if reference else "本地暂无可核对的原帖标识。"
     when = event_time_html(root, True) if root and root["earliest_utc"] else ""
     quote = context_quote(root, root_url, "原帖上文", missing, level=3,
-                          link_label="在 Weverse 查看原帖", when=when, collapsible=cloud)
+                          link_label="在 Weverse 查看原帖", when=when, collapsible=cloud and root is not None and root["body_status"] != "unknown")
     return quote, root_url
 
 
-def event_card(store, row, query, show_date, root_url):
-    time_html = event_time_html(row, show_date)
+def event_card(store, row, query, show_date, root_url, previous_member):
+    time_html = event_time_html(row, False)
     scope = Scope(row["source"], row["community"], row["member_key"])
     event_url = checked_url(store, scope, row["official_url"])
     lead, parent_url = "", None
     if row["kind"] == "reply":
         lead, parent_url = parent_quote(store, row, scope, event_url, query)
 
-    media = {url: label if label != "查看原帖" else "在 Weverse 查看原页"
+    original_label = "在 Weverse 查看原页"
+    media = {url: label if label != "查看原帖" else original_label
              for label, link in store.media_entries(row["id"])
              if (url := checked_url(store, scope, link))}
-    links = [official_link(url, label) for url, label in media.items()]
+    links = [official_link(url, label) for url, label in media.items() if label != original_label]
+    original_urls = [url for url, label in media.items() if label == original_label]
     if (event_url and row["kind"] == "reply" and row["platform_event_id"]
             and re.fullmatch(r"[0-9]+-[0-9]+", row["platform_event_id"])
             and event_url.endswith("/comment/" + str(row["parent_comment_ref"]))):
         links.append(official_link(event_url + "?anchor=" + row["platform_event_id"], "在 Weverse 查看回复"))
     elif event_url and event_url not in media and event_url not in (root_url, parent_url):
-        links.append(official_link(event_url, "在 Weverse 查看原页"))
+        original_urls.append(event_url)
+    if parent_url:
+        links.append(official_link(parent_url, "在 Weverse 查看被回复的原评论"))
     media_only = row["kind"] == "post" and row["body_status"] == "empty" and bool(media)
-    body = "" if media_only else f'<div class="artist-copy">{body_html(row, query)}</div>'
+    continuation = not media_only and row["member_key"] == previous_member
+    continuation_attr = " data-continuation" if continuation else ""
+    date_html = f'<span class="event-date">{event_date(row)[0].isoformat()}</span>' if show_date else ""
+    time_label = f'<span class="event-time">{time_html}</span>'
+    text = body_html(row, query)
+    restriction = ""
     if row["kind"] == "post" and row["visibility"] == "restricted":
-        body = '<p class="note">密码帖 · 需要密码才能查看原帖</p>' + (body if row["body_text"] else "")
+        restriction = '<p class="note">密码帖 · 需要密码才能查看原帖</p>'
+        text = restriction + (text if row["body_text"] else "")
+    body = f'<div class="artist-copy">{text}</div>'
+    stamp = f'<div class="entry-stamp">{date_html}{time_label}</div>'
+    if original_urls:
+        originals = "".join(official_link(url, original_label) for url in original_urls)
+        links.append(f'<span class="official-originals">{originals}</span>')
     link_class = "official-links media-only" if media_only else "official-links"
     links_html = f'<div class="{link_class}">{"".join(links)}</div>' if links else ""
     return f"""
-      <article id="entry-{row['id']}" class="entry card" data-event-id="{row['id']}" data-kind="{row['kind']}" data-member="{escape(row['member_key'])}">
-        <header><h3>{escape(row["display_name"])}</h3><span class="kind">{KINDS[row["kind"]]}</span>
-        <span class="event-time">{time_html}</span></header>
-        {lead}{body}{links_html}
+      <article id="entry-{row['id']}" class="entry card" data-event-id="{row['id']}" data-kind="{row['kind']}" data-member="{escape(row['member_key'])}"{continuation_attr}>
+        <span class="kind">{KINDS[row["kind"]]}</span>
+        <header class="entry-head"><h3 class="entry-name">{escape(row["display_name"])}</h3></header>
+        {stamp}{lead}{restriction if media_only else body}{links_html}
       </article>"""
 
 
@@ -395,7 +428,9 @@ def thread_html(store, rows, day, query, *, cloud=False):
         root, root_url = root_quote(store, rows, cloud=cloud)
         root = f'<div class="thread-root">{root}</div>'
     show_date = any(event_date(row)[0] != day for row in rows)
-    cards = "".join(event_card(store, row, query, show_date, root_url) for row in rows)
+    cards = "".join(event_card(store, row, query, show_date, root_url,
+                               rows[index - 1]["member_key"] if index else None)
+                    for index, row in enumerate(rows))
     return f'<li class="thread" data-group-id="{rows[0]["group_id"]}">{root}{cards}</li>'
 
 
@@ -434,16 +469,11 @@ def render_timeline(store, query, *, cloud=False):
 
 def invalid_filters():
     form = dict(member="", kind="", start="", end="", size="10", page="", q="")
-    return filter_form(form, MEMBERS) + '<p class="notice">筛选参数无效。请检查日期范围和分页设置。</p>'
+    return filter_form(form) + '<p class="notice">筛选参数无效。请检查日期范围和分页设置。</p>'
 
 
 def timeline_content(store, filters, *, cloud=False):
     form, selection, requested_page, size = filters
-    members = dict(MEMBERS)
-    members.update(store.db.execute(
-        "SELECT member_key, display_name FROM members WHERE source = ? AND community = ? ORDER BY member_key",
-        (SOURCE, COMMUNITY),
-    ))
     total, groups, page, rows = store.grouped_timeline(**selection, page=requested_page, size=size)
     if not total:
         has_history = store.timeline_count(source=SOURCE, community=COMMUNITY, subscribed_only=False)
@@ -453,11 +483,11 @@ def timeline_content(store, filters, *, cloud=False):
             message = "当前筛选范围内没有匹配的艺人正文。"
         else:
             message = "没有符合筛选条件的动态。"
-        matches = '<p class="count" data-total="0">共 0 条动态</p>'
-        return filter_form(form, members) + matches + f'<p class="notice">{message}</p>'
+        matches = '<p class="count" data-total="0" data-groups="0">共 <b>0</b> 条动态 · <b>0</b> 个讨论</p>'
+        return filter_form(form) + matches + f'<p class="notice">{message}</p>'
     last = (groups + size - 1) // size
-    return (filter_form(form, members) +
-            f'<p class="count" data-total="{total}" data-groups="{groups}">共 {groups} 组 · {total} 条动态</p>'
+    return (filter_form(form) +
+            f'<p class="count" data-total="{total}" data-groups="{groups}">共 <b>{total}</b> 条动态 · <b>{groups}</b> 个讨论</p>'
             f'{timeline_html(store, rows, form["q"], cloud=cloud)}{page_links(form, page, last)}')
 
 
@@ -470,16 +500,16 @@ def timeline_page(database, query, token, panel=""):
     try:
         if not database.is_file():
             note = '<p class="notice">当前数据目录没有历史数据库。保存过动态后，重新打开本页即可查看。</p>'
-            return layout(filter_form(form, MEMBERS) + note, token, panel)
+            return layout(filter_form(form) + note, token, panel)
         if not database.stat().st_size:
             note = '<p class="notice">当前数据库文件为空。</p>'
-            return layout(filter_form(form, MEMBERS) + note, token, panel)
+            return layout(filter_form(form) + note, token, panel)
         with closing(Store(database, HOSTS, read_only=True)) as store:
             store.db.execute("BEGIN")
             return layout(timeline_content(store, filters), token, panel)
     except (ValueError, OSError, sqlite3.Error):
         failure = '<p class="notice">无法读取当前数据库。请检查数据库格式，或稍后重试。</p>'
-        return layout(filter_form(form, MEMBERS) + failure, token, panel)
+        return layout(filter_form(form) + failure, token, panel)
 
 
 class ReadingServer(ThreadingHTTPServer):

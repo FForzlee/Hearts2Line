@@ -141,6 +141,32 @@ class CloudTests(TestCase):
         self.assertTrue(reopen(self.port))
         return self.state()
 
+    def test_archive_loading_preserves_snapshot_without_meta_refresh(self):
+        reached, resume = Event(), Event()
+        self.github.hold = reached, resume
+        self.addCleanup(resume.set)
+        self.cloud.state.start_refresh()
+        self.assertTrue(reached.wait(5))
+        initial = request(self.port)[2]
+        self.assertIn('http-equiv="refresh"', initial)
+        self.assertNotIn('data-snapshot-loading', initial)
+        resume.set()
+        self.state()
+
+        reached, resume = Event(), Event()
+        self.github.hold = reached, resume
+        self.addCleanup(resume.set)
+        self.github.version = SECOND
+        self.cloud.state.start_refresh()
+        self.assertTrue(reached.wait(5))
+        refreshing = request(self.port)[2]
+        self.assertNotIn('http-equiv="refresh"', refreshing)
+        self.assertIn('data-snapshot-loading', refreshing)
+        self.assertIn('data-total="7"', refreshing)
+        resume.set()
+        self.state()
+        self.assertNotIn('data-snapshot-loading', request(self.port)[2])
+
     def test_old_runtime_is_preserved(self):
         from hearts2line_cloud import OlderService
         self.cloud.runtime_version = "old"

@@ -147,7 +147,7 @@ class WebSyncTests(unittest.TestCase):
             self.assertIn("已完成 4 / 4 个列表", page)
             self.assertIn("共新增 1 条，编辑 1 条。", page)
             self.assertIn('name="q" value=""', page)
-            self.assertIn('<option value="ian" selected>', page)
+            self.assertIn('<input type="radio" name="member" value="ian" checked>', page)
             self.assertIn('data-sync-list="stella-comment"', page)
             self.assertIn("<dt>编辑</dt><dd>1</dd>", page)
             self.assertIn("<dt>跳过</dt><dd>2</dd>", page)

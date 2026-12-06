@@ -97,7 +97,7 @@ try {
 
     await page.goto(await start("partial"));
     await page.reload();
-    await page.locator('[name="member"]').selectOption("ian");
+    await page.locator('input[name="member"][value="ian"]').check();
     await page.getByRole("searchbox").fill("中文");
     await page.getByRole("button", { name: "搜索", exact: true }).click();
     await panel.getByText("上次检查").waitFor();
