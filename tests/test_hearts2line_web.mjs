@@ -91,7 +91,7 @@ async function checkNotebook(page) {
   assert.equal(await cards.filter({ hasText: "窗口外样本" }).count(), 0);
 
   assert.deepEqual(await reply.evaluate(card => Array.from(card.children, child => child.className || child.tagName)),
-    ["HEADER", "artist-copy", "context-quote"]);
+    ["HEADER", "context-quote", "artist-copy"]);
   assert.equal(await reply.getByRole("heading", { name: "Stella" }).isVisible(), true);
   assert.equal(await quote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
   assert.equal(await quote.getByText("仅存部分原文", { exact: true }).isVisible(), true);
@@ -138,8 +138,8 @@ async function checkNotebook(page) {
   await page.setViewportSize({ width: 900, height: 710 });
   const sticky = await page.evaluate(() => {
     const groups = document.querySelectorAll(".timeline-day");
-    const first = groups[0].querySelector("h2");
-    const next = groups[1].querySelector("h2");
+    const first = groups[0].querySelector(".day-heading");
+    const next = groups[1].querySelector(".day-heading");
     const top = element => element.getBoundingClientRect().top;
     const firstTop = top(groups[0]) + scrollY;
     const nextTop = top(groups[1]) + scrollY;
@@ -318,6 +318,179 @@ async function checkGroupedLayout(page, home) {
   await cdp.detach();
 }
 
+async function checkReplyReading(browser) {
+  const server = spawn(python, ["-B", "-m", "tests.test_hearts2line_web", "--serve-reading-fixture",
+    join(temporary, "reply-reading.sqlite")], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const context = await browser.newContext({ viewport: { width: 320, height: 750 } });
+  try {
+    const lines = createInterface({ input: server.stdout });
+    let urls;
+    try {
+      const [line] = await once(lines, "line", { signal: AbortSignal.timeout(12000) });
+      urls = line.split(" ");
+    } finally {
+      lines.close();
+    }
+    assert.equal(urls.length, 2);
+    const origins = urls.map(url => new URL(url).origin);
+    const external = [];
+    await context.route("**/*", route => {
+      const origin = new URL(route.request().url()).origin;
+      if (origins.includes(origin)) return route.continue();
+      external.push(origin);
+      return route.abort();
+    });
+    const page = await context.newPage();
+    const errors = [];
+    const requests = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => requests.push(request.url()));
+
+    for (const [index, url] of urls.entries()) {
+      const cloud = index === 1;
+      await page.goto(url, { waitUntil: "networkidle" });
+      const day = date => page.locator(".timeline-day").filter({ has: page.locator(`.day-heading time[datetime="${date}"]`) });
+      const mixed = day("2026-12-06");
+      const solo = day("2026-12-05");
+      const buttons = date => date.locator(".day-controls button");
+      const button = (date, name) => date.getByRole("button", { name, exact: true });
+      const card = text => mixed.locator(".card").filter({ has: page.locator(".artist-copy").filter({ hasText: text }) });
+      const stella = card("Stella 回复 Ian");
+      const ian = card("Ian 回复 Stella");
+      const fan = card("粉丝独立评论");
+      const unknown = card("Stella 回复部分存档").locator(".context-quote");
+      const stellaQuote = stella.locator(".context-quote");
+      const color = element => element.evaluate(node => getComputedStyle(node).backgroundColor);
+      const ianBlue = "rgb(234, 243, 255)";
+      const stellaPink = "rgb(252, 236, 242)";
+      const gray = "rgb(241, 240, 238)";
+      assert.deepEqual(await buttons(mixed).allTextContents(), ["收起 Ian", "收起 Stella"]);
+      assert.deepEqual(await buttons(solo).allTextContents(), ["收起 Ian"]);
+      assert.deepEqual(await stella.evaluate(node => [...node.children].map(child => child.tagName)),
+        ["HEADER", "SECTION", "DIV", "DIV"]);
+      assert.equal(await stellaQuote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
+      assert.equal(await stellaQuote.locator(".context-meta").textContent(), "Ian 2026-12-05 · 09:00");
+      assert.ok((await stellaQuote.locator(".body-copy").textContent()).startsWith("长文开头\n"));
+      assert.ok((await stellaQuote.locator(".body-copy").textContent()).endsWith("长文结尾"));
+      assert.equal(await stellaQuote.locator(".body-copy").evaluate(node => getComputedStyle(node).whiteSpace), "pre-wrap");
+      const original = "https://weverse.io/hearts2hearts/fanpost/0-510/comment/0-511";
+      assert.equal(await stellaQuote.getByRole("link").getAttribute("href"), original);
+      assert.equal(await stella.getByRole("link", { name: "在 Weverse 查看回复" }).getAttribute("href"), original + "?anchor=0-516");
+      assert.equal(await color(stella), stellaPink);
+      assert.equal(await color(stellaQuote), ianBlue);
+      assert.equal(await color(ian), ianBlue);
+      assert.equal(await color(ian.locator(".context-quote")), stellaPink);
+      assert.equal(await ian.locator(".context-meta strong").textContent(), "Stella");
+      assert.equal(await color(fan), gray);
+      const fanQuote = card("Ian 回复粉丝").locator(".context-quote");
+      assert.equal(await color(fanQuote), gray);
+      assert.equal(await fanQuote.locator(".context-meta strong").textContent(), "虚构粉丝");
+      assert.equal(await color(unknown), gray);
+      assert.equal(await unknown.getByText("作者未知").isVisible(), true);
+      assert.equal(await unknown.getByText("时间未知").isVisible(), true);
+      assert.equal(await unknown.getByText("仅存部分原文").isVisible(), true);
+      assert.equal(await unknown.locator(".body-copy").textContent(), "仅存开头\n仅存结尾");
+      const undated = card("Ian 单独回复").locator(".context-quote");
+      assert.equal(await undated.locator(".context-meta").textContent(), "Stella 时间未知");
+      assert.equal(await undated.locator(".body-copy").textContent(), "Stella 未存时间的评论");
+
+      const root = stella.locator("..").locator(".thread-root");
+      const otherRoots = [
+        [card("Ian 单独回复"), "Stella", stellaPink],
+        [card("Stella 回复部分存档"), "虚构粉丝", gray],
+        [card("Ian 评论未知作者原帖"), "作者未知", gray],
+      ];
+      for (const [entry, author, background] of [[stella, "Ian", ianBlue], ...otherRoots]) {
+        const threadRoot = entry.locator("..").locator(".thread-root");
+        const quote = threadRoot.locator(".context-quote");
+        const summary = threadRoot.locator("summary");
+        if (cloud) {
+          assert.equal(await quote.isVisible(), false);
+          await summary.click();
+          assert.equal(await color(summary.locator("..")), background);
+        } else {
+          assert.equal(await summary.count(), 0);
+        }
+        assert.equal(await quote.isVisible(), true);
+        assert.equal(await quote.locator(".context-meta strong").textContent(), author);
+        assert.equal(await color(quote), background);
+        if (cloud) {
+          await summary.click();
+          assert.equal(await quote.isVisible(), false);
+          assert.equal(await summary.isVisible(), true);
+        }
+      }
+      const layout = await mixed.locator(".day-heading").evaluate(node => ({
+        date: node.querySelector("h2").getBoundingClientRect().bottom,
+        controls: node.querySelector(".day-controls").getBoundingClientRect().top,
+        width: document.documentElement.scrollWidth,
+      }));
+      assert.ok(layout.controls >= layout.date && layout.width <= 320);
+
+      const ianOnlyGroup = card("Ian 单独回复").locator("..");
+      const stellaOnlyGroup = unknown.locator("../..");
+      const requestCount = requests.length;
+      const ianButton = button(mixed, "收起 Ian");
+      assert.equal(await ianButton.getAttribute("aria-expanded"), "true");
+      await ianButton.focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await button(mixed, "展开 Ian").getAttribute("aria-expanded"), "false");
+      assert.equal(await ian.isVisible(), false);
+      assert.equal(await ianOnlyGroup.isVisible(), false);
+      assert.equal(await stellaQuote.isVisible(), true);
+      assert.equal(await solo.locator(".card").isVisible(), true);
+
+      await button(mixed, "收起 Stella").click();
+      assert.equal(await stella.isVisible(), false);
+      assert.equal(await stellaOnlyGroup.isVisible(), false);
+      assert.equal(await root.isVisible(), true);
+      assert.equal(await fan.isVisible(), true);
+      assert.deepEqual(await buttons(mixed).allTextContents(), ["展开 Ian", "展开 Stella"]);
+      await button(mixed, "展开 Ian").focus();
+      await page.keyboard.press("Space");
+      assert.equal(await button(mixed, "收起 Ian").getAttribute("aria-expanded"), "true");
+      assert.equal(await ian.isVisible(), true);
+      assert.equal(await ianOnlyGroup.isVisible(), true);
+      assert.equal(await ian.locator(".context-quote").isVisible(), true);
+      assert.equal(await stella.isVisible(), false);
+      await button(solo, "收起 Ian").click();
+      assert.equal(await solo.locator(".thread").isVisible(), false);
+      assert.equal(await button(solo, "展开 Ian").isVisible(), true);
+      assert.equal(await solo.getByRole("heading").isVisible(), true);
+      assert.equal(await ian.isVisible(), true);
+      assert.equal(requests.length, requestCount);
+
+      await page.reload({ waitUntil: "networkidle" });
+      assert.deepEqual(await buttons(mixed).allTextContents(), ["收起 Ian", "收起 Stella"]);
+      assert.deepEqual(await buttons(solo).allTextContents(), ["收起 Ian"]);
+      assert.equal(await stella.isVisible(), true);
+      assert.equal(await solo.locator(".card").isVisible(), true);
+
+      await page.locator('[name="member"]').selectOption("stella");
+      await page.getByRole("searchbox").fill("片段찾기 %_ 📖");
+      await page.getByRole("button", { name: "搜索", exact: true }).click();
+      assert.deepEqual(await buttons(mixed).allTextContents(), ["收起 Stella"]);
+      assert.equal(await solo.count(), 0);
+      assert.equal(await stellaQuote.locator("details").count(), 0);
+      assert.ok((await stellaQuote.locator(".body-copy").textContent()).endsWith("长文结尾"));
+      assert.equal(await stellaQuote.locator("mark").count(), 2);
+      assert.equal(await stellaQuote.getByRole("link").getAttribute("href"), original);
+      await button(mixed, "收起 Stella").click();
+      assert.equal(await stella.locator("..").isVisible(), false);
+      assert.equal(await button(mixed, "展开 Stella").isVisible(), true);
+    }
+    assert.deepEqual(errors, []);
+    assert.deepEqual(external, []);
+  } finally {
+    await context.close();
+    if (server.exitCode === null) {
+      const exited = once(server, "exit");
+      server.kill();
+      await exited;
+    }
+  }
+}
+
 try {
   let url = arguments_[1];
   if (fixture) {
@@ -411,6 +584,7 @@ try {
     await checkGroupedFilters(page, url);
     await checkGroupedLayout(page, url);
     await checkSearch(page, url);
+    await checkReplyReading(browser);
     await page.goto(url);
     await openFilters();
     await page.locator('[name="member"]').selectOption("stella");
@@ -453,7 +627,7 @@ try {
     fixture, activities: baseline.all.flat().length, groups: baseline.all.length, pageOne: Math.min(3, baseline.all.length),
     pageTwo: baseline.all.slice(3, 6).length, filtered: baseline.filtered.length,
     searchAndReadingPosition: fixture, matchedFilter: fixture ? null : baseline.matched.ids.length,
-    browsingExternal, syncPosts, groupLayoutAndZoom: fixture,
+    browsingExternal, syncPosts, groupLayoutAndZoom: fixture, localAndCloudReplyReading: fixture,
   }));
 } finally {
   await browser?.close();

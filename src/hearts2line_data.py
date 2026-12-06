@@ -667,20 +667,20 @@ class Store:
         parent = root if event["kind"] == "comment" else self._context_record(
             event, "comment", event["parent_comment_ref"]
         )
-        if event["kind"] == "reply" and parent is not None and root_ref is not None:
-            if parent["root_post_ref"] not in (None, root_ref):
-                parent = None
-            elif parent["body_status"] in ("truncated", "unknown"):
-                # The observed quote can supply a fuller body for this exact parent in the same thread.
-                quote = self.db.execute(
-                    """SELECT body_text, body_status, visibility, official_url FROM context
-                       WHERE (source, community, kind, platform_event_id, root_post_ref) = (?, ?, 'comment', ?, ?)
-                         AND body_status IN ('complete', 'empty')""",
-                    (event["source"], event["community"], event["parent_comment_ref"], root_ref),
-                ).fetchone()
-                if quote is not None:
-                    parent.update(body_text=quote["body_text"], body_status=quote["body_status"],
-                                  visibility=quote["visibility"], official_url=parent["official_url"] or quote["official_url"])
+        if (event["kind"] == "reply" and root_ref and parent and parent["member_key"]
+                and parent["body_status"] in ("truncated", "unknown")):
+            # An archived quote can supply more text for the same confirmed parent.
+            quote = self.db.execute(
+                """SELECT body_text, body_status, visibility, official_url FROM context
+                   WHERE (source, community, kind, platform_event_id, root_post_ref) = (?, ?, 'comment', ?, ?)
+                     AND (body_status IN ('complete', 'empty') OR
+                          (body_status = 'truncated' AND length(body_text) > ?))""",
+                (event["source"], event["community"], event["parent_comment_ref"], root_ref,
+                 len(parent["body_text"] or "")),
+            ).fetchone()
+            if quote is not None:
+                parent.update(body_text=quote["body_text"], body_status=quote["body_status"],
+                              visibility=quote["visibility"], official_url=parent["official_url"] or quote["official_url"])
         result = {"root": root, "parent": parent, "parent_message": None}
         if event["kind"] != "post" and (parent is None or parent["body_status"] == "unknown"):
             result["parent_message"] = "上文不可见"
@@ -691,12 +691,17 @@ class Store:
             return None
         fields = "kind, platform_event_id, root_post_ref, body_text, body_status, visibility, official_url"
         key = (event["source"], event["community"], kind, reference)
+        root_ref = event["root_post_ref"]
         record = self.db.execute(
-            f"""SELECT {fields}, published_at_utc, earliest_utc, observed_date, observed_offset_minutes
-                FROM events
+            f"""SELECT {fields}, published_at_utc, earliest_utc, observed_date, observed_offset_minutes,
+                       member_key, display_name
+                FROM events JOIN members USING (source, community, member_key)
                 WHERE (source, community, kind, platform_event_id) = (?, ?, ?, ?)
-                UNION ALL SELECT {fields}, NULL, NULL, NULL, NULL FROM context
-                WHERE (source, community, kind, platform_event_id) = (?, ?, ?, ?) LIMIT 1""",
-            (*key, *key),
+                  AND (kind = 'post' OR (root_post_ref = ? AND root_post_ref <> ''))
+                UNION ALL SELECT {fields}, NULL, NULL, NULL, NULL, NULL, NULL FROM context
+                WHERE (source, community, kind, platform_event_id) = (?, ?, ?, ?)
+                  AND (root_post_ref IS NULL OR ? IS NULL OR root_post_ref = ?)
+                LIMIT 1""",
+            (*key, root_ref, *key, root_ref, root_ref),
         ).fetchone()
         return dict(record) if record is not None else None

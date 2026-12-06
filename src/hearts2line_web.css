@@ -11,6 +11,9 @@
   --quote: #eeedf9;
   --blue: #252c88;
   --pink: #8a3153;
+  --ian-surface: #eaf3ff;
+  --stella-surface: #fcecf2;
+  --neutral-surface: #f1f0ee;
   --brand-pink: #f5b9d0;
   background: var(--paper);
   color: var(--ink);
@@ -116,6 +119,11 @@ button { cursor: pointer; font-weight: 650; padding: .42rem .95rem; }
   position: sticky;
   top: 0;
   z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .2rem .7rem;
   margin: 0;
   padding: .25rem 0 .63rem;
   border-bottom: 1px solid var(--ink);
@@ -124,15 +132,23 @@ button { cursor: pointer; font-weight: 650; padding: .42rem .95rem; }
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
+.day-heading h2 { margin: 0; font: inherit; }
+.day-controls { display: flex; flex-wrap: wrap; gap: .3rem; }
+.day-controls:empty { display: none; }
+.day-controls button { padding-inline: .65rem; font-size: .875rem; }
 .day-entries { list-style: none; padding: 0; margin: 0; }
 .thread { min-width: 0; overflow-wrap: anywhere; }
 .thread + .thread { border-top: 1px solid var(--line); }
 .thread-root { padding-top: .85rem; }
 .event-time { margin-inline-start: auto; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .8125rem; }
-.card { --member-mark: var(--ink); padding: 1rem 0; }
+.card { padding: 1rem .85rem; background: var(--member-surface); }
 .card + .card { border-top: 1px solid var(--line); }
-.card[data-member="ian"] { --member-mark: var(--blue); }
-.card[data-member="stella"] { --member-mark: var(--pink); }
+:is(.card, .context-quote, .context-details) {
+  --member-mark: var(--ink);
+  --member-surface: var(--neutral-surface);
+}
+:is(.card, .context-quote, .context-details)[data-member="ian"] { --member-mark: var(--blue); --member-surface: var(--ian-surface); }
+:is(.card, .context-quote, .context-details)[data-member="stella"] { --member-mark: var(--pink); --member-surface: var(--stella-surface); }
 .card header { display: flex; align-items: baseline; gap: .25rem .62rem; flex-wrap: wrap; margin-bottom: .4rem; }
 .card h3 { margin: 0; color: var(--member-mark); font-size: 1.05rem; line-height: 1.4; }
 .kind { color: var(--muted); font-size: .8125rem; }
@@ -152,17 +168,23 @@ button { cursor: pointer; font-weight: 650; padding: .42rem .95rem; }
   padding-inline: .85rem;
   font-size: .91rem;
 }
+.context-quote, .context-details[open] {
+  background: var(--member-surface);
+  border-inline-start-color: var(--member-mark);
+}
 .context-quote { padding-block: .55rem; }
-.card > .context-quote, .card > .context-details { margin-top: .7rem; }
+.card > .context-quote { margin-block: .65rem .8rem; }
+.context-meta { display: flex; flex-wrap: wrap; gap: .15rem .6rem; margin-bottom: .25rem; font-size: .8125rem; color: var(--muted); }
+.context-meta strong { color: var(--member-mark); }
 .context-details > summary { cursor: pointer; padding: .65rem 0; color: var(--accent); font-size: .85rem; font-weight: 650; }
 .context-details > .context-quote { border: 0; padding: 0 0 .7rem; margin-inline-start: 0; }
 .context-details .context-label { display: none; }
 .context-label { margin: 0 0 .2rem; font-size: .8125rem; font-weight: 650; }
-.context-time { margin: 0 0 .2rem; font-size: .8125rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.context-time { font-variant-numeric: tabular-nums; }
 .context-quote blockquote { margin: 0; }
 .context-quote .official { margin-top: .35rem; font-size: .84rem; }
 .official-links { display: flex; flex-wrap: wrap; gap: .45rem 1rem; }
-.card header + .official-links, .artist-copy + .official-links, .context-details + .official-links, .context-quote + .official-links { margin-top: .65rem; }
+.card header + .official-links, .artist-copy + .official-links { margin-top: .65rem; }
 .official { display: inline-block; font-weight: 600; font-size: .875rem; }
 .media-only .official { border-bottom: 1px solid var(--line); padding-block: .12rem; }
 .notice { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 1.15rem; margin-top: 1rem; }
@@ -202,7 +224,7 @@ button { cursor: pointer; font-weight: 650; padding: .42rem .95rem; }
   input:is([type="search"], [type="date"]), select { font-size: 16px; }
   .filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .day-heading { font-size: 1.15rem; }
-  .card { padding: .85rem 0; }
+  .card { padding: .85rem .65rem; }
   .card h3 { font-size: .95rem; }
   .artist-copy { font-size: 1rem; }
   .card[data-kind="post"] .artist-copy { font-size: 1.125rem; }

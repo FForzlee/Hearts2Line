@@ -163,6 +163,11 @@ class CloudTests(TestCase):
         self.assertIn('data-total="7" data-groups="4"', body)
         self.assertIn('云端只读', body)
         self.assertIn(ROOT_URL, body)
+        self.assertIn('<script defer src="/reading.js"></script>', body)
+        script_status, script_headers, script = request(self.port, "/reading.js")
+        self.assertEqual(script_status, 200)
+        self.assertEqual(script_headers["Content-Type"], "text/javascript; charset=utf-8")
+        self.assertIn("aria-expanded", script)
         self.assertNotIn("检查新动态", body)
         self.assertNotIn("2026 年 10 月", body)
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -171,7 +176,9 @@ class CloudTests(TestCase):
             member, reply, page, second = [future.result()[2] for future in requests]
         self.assertIn('data-total="2"', member)
         self.assertIn('data-total="2"', reply)
-        self.assertIn('<summary>被回复的原评论</summary>', reply)
+        self.assertIn('<h4 class="context-label">被回复的原评论</h4>', reply)
+        self.assertNotIn('<summary>被回复的原评论</summary>', reply)
+        self.assertIn('<summary>原帖上文</summary>', reply)
         self.assertIn('旧帖的虚构父评论片段', reply)
         self.assertIn(f'href="{THREAD}"', reply)
         self.assertIn(f'href="{VIDEO}"', page)

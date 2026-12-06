@@ -120,6 +120,79 @@ def seed_notebook_check(path):
                   CheckSummary("paused", datetime(2026, 12, 5, 2, 24, tzinfo=timezone.utc), rows))
 
 
+def serve_reading_fixture(path):
+    from hearts2line_archive import export_archive
+    from hearts2line_cloud import CloudServer, GitHubArchive
+    from tests.test_hearts2line_cloud import FictionGitHub
+
+    def at(day, hour):
+        return Publication(instant=WINDOW_START + timedelta(days=day - 1, hours=hour))
+
+    def comment_url(root, parent):
+        return f"https://weverse.io/hearts2hearts/fanpost/{root}/comment/{parent}"
+
+    root = "0-510"
+    ian_parent = comment_url(root, "0-511")
+    stella_parent = comment_url(root, "0-512")
+    fan_parent = comment_url(root, "0-513")
+    partial_parent = comment_url("0-530", "0-531")
+    with closing(Store(path, HOSTS)) as store:
+        ian, stella, fan = (Scope("weverse", "hearts2hearts", member) for member in ("ian", "stella", "fan"))
+        store.put_member(ian, "Ian")
+        store.put_member(stella, "Stella")
+        store.put_member(fan, "虚构粉丝", subscribed=False)
+        store.import_page(ian, Page((
+            Event("post", root, publication=at(0, 7), body=Body("complete", "混合讨论原帖上文")),
+            Event("post", "0-500", publication=at(5, 8), body=Body("complete", "Ian 单独帖子")),
+            Event("comment", "0-511", publication=at(5, 9), root_post_ref=root,
+                  official_url=ian_parent, body=Body("complete", LONG_TEXT)),
+            Event("reply", "0-514", publication=at(6, 12), root_post_ref=root, parent_comment_ref="0-512",
+                  official_url=stella_parent, body=Body("complete", "Ian 回复 Stella")),
+            Event("reply", "0-515", publication=at(6, 13), root_post_ref=root, parent_comment_ref="0-513",
+                  official_url=fan_parent, body=Body("complete", "Ian 回复粉丝")),
+            Event("reply", "0-522", publication=at(6, 9), root_post_ref="0-520", parent_comment_ref="0-521",
+                  body=Body("complete", "Ian 单独回复")),
+            Event("comment", "0-551", publication=at(6, 8), root_post_ref="0-550",
+                  body=Body("complete", "Ian 评论未知作者原帖")),
+            Event("comment", "0-531", root_post_ref="0-540",
+                  body=Body("complete", "不能串用另一个讨论的评论")),
+        ), (Context("post", "0-550", body=Body("complete", "仅存文字的原帖")),)))
+        store.import_page(stella, Page((
+            Event("post", "0-520", publication=at(0, 8), body=Body("complete", "Stella 原帖上文")),
+            Event("comment", "0-512", publication=at(6, 10), root_post_ref=root,
+                  official_url=stella_parent, body=Body("complete", "Stella 已存原评论")),
+            Event("comment", "0-521", root_post_ref="0-520", body=Body("complete", "Stella 未存时间的评论")),
+            Event("reply", "0-516", publication=at(6, 14), root_post_ref=root, parent_comment_ref="0-511",
+                  official_url=ian_parent, body=Body("complete", f"Stella 回复 Ian {LONG_TERM}")),
+            Event("reply", "0-532", publication=at(6, 11), root_post_ref="0-530", parent_comment_ref="0-531",
+                  official_url=partial_parent, body=Body("complete", "Stella 回复部分存档")),
+        ), (Context("comment", "0-531", "0-530", Body("truncated", "仅存开头\n仅存结尾"),
+                    official_url=partial_parent),)))
+        store.import_page(fan, Page((
+            Event("post", "0-530", publication=at(0, 9), body=Body("complete", "粉丝原帖上文")),
+            Event("comment", "0-513", publication=at(6, 11), root_post_ref=root,
+                  official_url=fan_parent, body=Body("complete", "粉丝独立评论")),
+        )))
+
+    archive = path.parent / "reading-fixture-archive"
+    export_archive(path, archive)
+    github = FictionGitHub({file.name: file.read_bytes() for file in archive.iterdir()})
+
+    def offline_collector(*args, **kwargs):
+        raise AssertionError("Reading must not trigger collection")
+
+    with ReadingServer(path, 0) as local, CloudServer(0, GitHubArchive(github.open), collector=offline_collector) as cloud:
+        cloud.state.start_refresh()
+        worker = Thread(target=cloud.serve_forever, daemon=True)
+        worker.start()
+        try:
+            print(f"http://{local.host}/ http://{cloud.host}/", flush=True)
+            local.serve_forever()
+        finally:
+            cloud.shutdown()
+            worker.join()
+
+
 class ReadingTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(prefix="hearts2line-web-")
@@ -316,6 +389,8 @@ if __name__ == "__main__":
         seed_notebook_check(path)
     elif len(sys.argv) == 3 and sys.argv[1] == "--make-fixture":
         make_fixture(Path(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--serve-reading-fixture":
+        serve_reading_fixture(Path(sys.argv[2]))
     else:
         unittest.main()
 

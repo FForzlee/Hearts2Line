@@ -219,13 +219,13 @@ def layout(inner, token, panel, *, cloud=False, loading=False, cloud_checks=Fals
     since = min(CHECK_SINCE, WINDOW_START.date()) if cloud else WINDOW_START.date()
     mode = "云端阅读" if cloud_checks else "云端只读" if cloud else "本地只读"
     title = f" · {mode}" if cloud else ""
-    reading_script = '' if cloud else '<script defer src="/reading.js"></script>'
+    reader_mode = ' data-cloud' if cloud else ''
     reload_page = '<meta http-equiv="refresh" content="1">' if loading else ''
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hearts2Line · 动态手记{title}</title><link rel="stylesheet" href="/reading.css"><link rel="icon" href="/favicon.ico">
-{reading_script}{reload_page}
-</head><body><a class="skip" href="#reading">跳到时间线</a>
+<script defer src="/reading.js"></script>{reload_page}
+</head><body{reader_mode}><a class="skip" href="#reading">跳到时间线</a>
 <main class="workspace"><div class="site-column">
 <header class="top"><div class="identity"><p>Ian &amp; Stella</p>
 <h1 class="sr-only">动态手记</h1><a class="wordmark" href="/">Hearts<span>2</span>Line</a></div>
@@ -241,21 +241,21 @@ def marked_text(text, query):
     return f'<mark>{escape(query)}</mark>'.join(escape(part) for part in text.split(query))
 
 
-def body_html(row, query=""):
+def body_html(row, query="", *, excerpt=True):
     status = row["body_status"]
     if row["body_text"] is not None and status != "empty":
         note = '<span class="note">仅存部分原文</span>' if status == "truncated" else ""
         text = row["body_text"]
         full = f'<div class="body-copy">{marked_text(text, query)}</div>'
         hit = text.find(query) if query else -1
-        if hit < 0 or len(text) <= SNIPPET_THRESHOLD:
+        if not excerpt or hit < 0 or len(text) <= SNIPPET_THRESHOLD:
             return note + full
         start = max(0, hit - SNIPPET_CONTEXT)
         end = min(len(text), hit + len(query) + SNIPPET_CONTEXT)
         if start == 0 and end == len(text):
             return note + full
-        excerpt = marked_text(text[start:end], query)
-        return (f'{note}<div class="body-copy hit-excerpt">{"…" if start else ""}{excerpt}'
+        snippet = marked_text(text[start:end], query)
+        return (f'{note}<div class="body-copy hit-excerpt">{"…" if start else ""}{snippet}'
                 f'{"…" if end < len(text) else ""}</div>'
                 f'<details class="search-full"><summary>展开已存正文</summary>{full}</details>')
     text = "无正文" if status == "empty" else "本地暂无正文"
@@ -270,9 +270,9 @@ def event_date(row):
     return local.date(), clock
 
 
-def event_time_html(row, show_date):
+def event_time_html(row, show_date, *, day_only="仅日期"):
     day, clock = event_date(row)
-    time_html = f'<time datetime="{clock}">{clock}</time>' if clock else "仅日期"
+    time_html = f'<time datetime="{clock}">{clock}</time>' if clock else day_only
     if show_date:
         time_html = f'<time datetime="{day.isoformat()}">{day.isoformat()}</time> · {time_html}'
     if not clock and row["observed_offset_minutes"] != SINGAPORE.utcoffset(None).total_seconds() / 60:
@@ -294,26 +294,48 @@ def official_link(url, label):
             f'rel="noopener noreferrer">{escape(label)}</a>')
 
 
-def context_quote(item, url, label, missing, *, level=4, link_label=None, when=""):
+def context_quote(item, url, label, missing, *, level, link_label, when="", query="", collapsible=False):
+    member = (item["member_key"] or "") if item else ""
+    author = (item["display_name"] or "作者未知") if item else "作者未知"
+    member_attr = f' data-member="{escape(member)}"'
+    time_html = f' <span class="context-time">{when}</span>' if when else ""
     if item is not None and item["body_status"] != "unknown":
-        content = f'<h{level} class="context-label">{label}</h{level}>{when}<blockquote>{body_html(item)}</blockquote>'
+        content = f'<blockquote>{body_html(item, query, excerpt=False)}</blockquote>'
     else:
         content = f'<p class="muted">{missing}</p>'
-    link = official_link(url, link_label or "在 Weverse 查看" + label)
-    return f'<section class="context-quote">{content}{link}</section>'
+    link = official_link(url, link_label)
+    quote = (f'<section class="context-quote"{member_attr}>'
+             f'<h{level} class="context-label">{label}</h{level}>'
+             f'<div class="context-meta"><strong>{escape(author)}</strong>{time_html}</div>'
+             f'{content}{link}</section>')
+    if collapsible:
+        return f'<details class="context-details"{member_attr}><summary>{label}</summary>{quote}</details>'
+    return quote
 
 
-def parent_quote(store, row, scope, event_url):
+def parent_quote(store, row, scope, event_url, query):
     parent = store.context_for(row["id"])["parent"]
-    parent_url = checked_url(store, scope, parent["official_url"] if parent else None)
-    root_page, _, comment_id = (event_url or "").partition("/comment/")
-    same_thread = root_page.rsplit("/", 1)[-1] == row["root_post_ref"]
-    if same_thread and comment_id and comment_id == row["parent_comment_ref"]:
-        parent_url = parent_url or event_url
-    return context_quote(parent, parent_url, "被回复的原评论", "本地暂无被回复的原评论。"), parent_url
+    parent_url = None
+    reference = row["parent_comment_ref"]
+    if reference and row["root_post_ref"]:
+        for candidate in (parent["official_url"] if parent else None, event_url):
+            url = checked_url(store, scope, candidate)
+            page, _, comment_id = (url or "").partition("/comment/")
+            if page.rsplit("/", 1)[-1] == row["root_post_ref"] and comment_id == reference:
+                parent_url = url
+                break
+
+    when = "时间未知"
+    if parent and parent["earliest_utc"]:
+        when = event_time_html(parent, True, day_only=when)
+    elif parent and parent["observed_date"]:
+        when = f'原记录 {escape(parent["observed_date"])} · {when}'
+    quote = context_quote(parent, parent_url, "被回复的原评论", "本地暂无被回复的原评论。",
+                          level=4, link_label="在 Weverse 查看被回复的原评论", when=when, query=query)
+    return quote, parent_url
 
 
-def root_quote(store, rows):
+def root_quote(store, rows, *, cloud):
     first = rows[0]
     reference = first["thread_ref"]
     root = store.context_for(first["id"])["root"] if reference else None
@@ -329,21 +351,19 @@ def root_quote(store, rows):
                     root_url = checked_url(store, scope, page)
                     break
     missing = "本地暂无原帖上文。" if reference else "本地暂无可核对的原帖标识。"
-    when = f'<p class="context-time">{event_time_html(root, True)}</p>' if root and root["earliest_utc"] else ""
+    when = event_time_html(root, True) if root and root["earliest_utc"] else ""
     quote = context_quote(root, root_url, "原帖上文", missing, level=3,
-                          link_label="在 Weverse 查看原帖", when=when)
+                          link_label="在 Weverse 查看原帖", when=when, collapsible=cloud)
     return quote, root_url
 
 
-def event_card(store, row, query, show_date, root_url, *, cloud=False):
+def event_card(store, row, query, show_date, root_url):
     time_html = event_time_html(row, show_date)
     scope = Scope(row["source"], row["community"], row["member_key"])
     event_url = checked_url(store, scope, row["official_url"])
     lead, parent_url = "", None
     if row["kind"] == "reply":
-        lead, parent_url = parent_quote(store, row, scope, event_url)
-        if cloud:
-            lead = f'<details class="context-details"><summary>被回复的原评论</summary>{lead}</details>'
+        lead, parent_url = parent_quote(store, row, scope, event_url, query)
 
     media = {url: label if label != "查看原帖" else "在 Weverse 查看原页"
              for label, link in store.media_entries(row["id"])
@@ -362,22 +382,20 @@ def event_card(store, row, query, show_date, root_url, *, cloud=False):
     link_class = "official-links media-only" if media_only else "official-links"
     links_html = f'<div class="{link_class}">{"".join(links)}</div>' if links else ""
     return f"""
-      <article class="entry card" data-event-id="{row['id']}" data-kind="{row['kind']}" data-member="{escape(row['member_key'])}">
+      <article id="entry-{row['id']}" class="entry card" data-event-id="{row['id']}" data-kind="{row['kind']}" data-member="{escape(row['member_key'])}">
         <header><h3>{escape(row["display_name"])}</h3><span class="kind">{KINDS[row["kind"]]}</span>
         <span class="event-time">{time_html}</span></header>
-        {body}{lead}{links_html}
+        {lead}{body}{links_html}
       </article>"""
 
 
 def thread_html(store, rows, day, query, *, cloud=False):
     root, root_url = "", None
     if rows[0]["kind"] != "post":
-        root, root_url = root_quote(store, rows)
-        if cloud:
-            root = f'<details class="context-details"><summary>原帖上文</summary>{root}</details>'
+        root, root_url = root_quote(store, rows, cloud=cloud)
         root = f'<div class="thread-root">{root}</div>'
     show_date = any(event_date(row)[0] != day for row in rows)
-    cards = "".join(event_card(store, row, query, show_date, root_url, cloud=cloud) for row in rows)
+    cards = "".join(event_card(store, row, query, show_date, root_url) for row in rows)
     return f'<li class="thread" data-group-id="{rows[0]["group_id"]}">{root}{cards}</li>'
 
 
@@ -387,7 +405,8 @@ def timeline_html(store, rows, query, *, cloud=False):
         heading = f'<time datetime="{day.isoformat()}">{day.year} 年 {day.month} 月 {day.day} 日</time>'
         cards = "".join(thread_html(store, list(thread), day, query, cloud=cloud)
                         for _, thread in groupby(events, key=lambda row: row["group_id"]))
-        days.append(f'<section class="timeline-day"><h2 class="day-heading">{heading}</h2>'
+        days.append(f'<section class="timeline-day"><div class="day-heading"><h2>{heading}</h2>'
+                    '<div class="day-controls"></div></div>'
                     f'<ol class="day-entries">{cards}</ol></section>')
     return '<div class="timeline">' + "".join(days) + '</div>'
 

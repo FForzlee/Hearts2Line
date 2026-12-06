@@ -613,7 +613,7 @@ class CloudState:
 class CloudHandler(ReadingHandler):
     def do_GET(self):
         target = urlsplit(self.path)
-        if target.path in ("/reading.css", "/favicon.ico", "/sync-status.js", "/check-selection.js"):
+        if target.path in ("/reading.css", "/reading.js", "/favicon.ico", "/sync-status.js", "/check-selection.js"):
             super().do_GET()
             return
         if not self.valid_host():
