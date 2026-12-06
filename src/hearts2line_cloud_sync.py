@@ -170,6 +170,7 @@ COVERAGE = {"checkpoint", "date_boundary", "confirmed_end", "incomplete"}
 
 
 REASONS = {**RESULTS, "page_budget": "达到批次上限", "tail_unverified": "列表未增长，末尾未经确认",
+           "boundary_unverified": "已到日期边界，部分卡片或排序未核实",
            "covered_interval": "时间段已归档",
            "list_shifted": "列表顺序变化", "batch_shifted": "批次顺序变化", "repeat_batch": "重复批次",
            "outside_type": "范围外活动", "restricted": "受限内容", "reply_or_unmatched": "回复未能匹配",

@@ -343,7 +343,7 @@ class CloudState:
         label = "帖子" if kind == "post" else "评论及回复"
         milestone = f" · 已恢复 {update['step']} 批" if update.get("step") else ""
         return (f"第 {number}/{len(self.selected)} 路 · {member.title()} {label} · "
-                f"已读 {update['count']} 张 · {stage}{milestone}")
+                f"已扫描 {update['count']} 张卡片 · {stage}{milestone}")
 
     def _progress(self, update):
         with self.lock:

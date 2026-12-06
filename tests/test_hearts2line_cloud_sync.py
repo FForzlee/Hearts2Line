@@ -558,7 +558,7 @@ class CloudSyncTests(TestCase):
             for _ in range(2):
                 status = json.loads(request(self.port, "/check-progress")[2])
                 self.assertTrue(status["running"])
-                self.assertIn("第 4/4 路 · Stella 评论及回复 · 已读 17 张", status["text"])
+                self.assertIn("第 4/4 路 · Stella 评论及回复 · 已扫描 17 张卡片", status["text"])
             self.assertEqual(self.rounds, 1)
         finally:
             resume.set()
@@ -664,7 +664,7 @@ class CloudSyncTests(TestCase):
         self.assertEqual(self.remote.attempts, [])
         page = request(self.port)[2]
         self.assertIn("连续 120 秒未取得采集进展", page)
-        self.assertIn("Ian 评论及回复 · 已读 4 张 · 正在返回列表并恢复阅读位置 · 已恢复 2 批", page)
+        self.assertIn("Ian 评论及回复 · 已扫描 4 张卡片 · 正在返回列表并恢复阅读位置 · 已恢复 2 批", page)
         self.assertIn("已完成 0 / 4 个列表", page)
         self.assertIn('type="submit">检查新动态', page)
         self.assertFalse(json.loads(request(self.port, "/check-progress")[2])["running"])

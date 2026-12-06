@@ -220,8 +220,9 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             const batchEnd = index + 1 === current.length;
             const position = skipDetail ? await activityCardPosition(card, kind) : {};
             const window = publicationWindow(position.publication);
+            const listKey = duplicateHint ? null : current[index];
             if (skipDetail?.(window))
-                return { window, identity: duplicateHint ? null : position.identity, covered: true, pinned, batchEnd };
+                return { window, identity: position.identity, listKey, covered: true, pinned, batchEnd };
             const reuse = incremental && (io.archive || io.budget) ? {archive: io.archive, member: io.member, budget: io.budget} : null;
             const result = await readActivityCard(page, card, kind, member, io.gate, incremental, reuse)
                 .catch(() => ({ issue: "detail_unavailable" }));
@@ -249,7 +250,7 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             const identity = postId ? "post:" + postId : record?.independent_reply_id
                 ? "reply:" + record.independent_reply_id : record?.independent_comment_id
                     ? "comment:" + record.independent_comment_id : position.identity;
-            return { ...result, window, identity, pinned, batchEnd,
+            return { ...result, window, identity, listKey, pinned, batchEnd,
                 ambiguous: result.ambiguous || (duplicateHint && !identity) };
         },
     };

@@ -18,7 +18,8 @@ async function scan(rows, cutoff, covered, until = at("07")) {
             if (!row?.record) return row || { end: true };
             const window = row.window || publicationWindow(row.record);
             if (skip(window))
-                return { window, covered: true, identity: row.identity, pinned: row.pinned, batchEnd: row.batchEnd };
+                return { window, covered: true, identity: row.identity, listKey: row.listKey,
+                    pinned: row.pinned, batchEnd: row.batchEnd };
             opened.push(row.identity);
             return row;
         },
@@ -58,6 +59,27 @@ test("a single old card, disorder and an uncertain tail cannot confirm the cutof
     const disorder = await scan([...rows, post("later", at("04"))], at("01"), []);
     assert.deepEqual(disorder.coverage, []);
     assert.equal(disorder.reason, "incomplete");
+});
+
+test("an identity gap pauses at the cutoff instead of scanning the whole older list", async () => {
+    const older = Array.from({ length: 1500 }, (_, i) => post(null, at("01") - (i + 1) * 1000,
+        { listKey: "older-" + i }));
+    const rows = [post("new", at("06")), { issue: "identity_unverified" }, ...older];
+    let reads = 0;
+    const result = await scanCoverage({
+        open: async () => ({}),
+        async read(index, skip) {
+            reads++;
+            const row = rows[index];
+            const window = publicationWindow(row.record);
+            return skip(window) ? { ...row, window, record: null, covered: true } : row;
+        },
+    }, { cutoff: at("01"), until: at("07"), covered: [] });
+    assert.equal(reads, 4);
+    assert.equal(result.reason, "incomplete");
+    assert.equal(result.stop, "boundary_unverified");
+    assert.deepEqual(result.coverage, [[at("06") + 1, at("07")]]);
+    assert.equal(result.records.length, 1);
 });
 
 test("daily scanning can collect more than 120 details across more than 40 batches", async () => {

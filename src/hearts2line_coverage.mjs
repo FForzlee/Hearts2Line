@@ -23,7 +23,7 @@ export async function scanCoverage(io, { cutoff, until, covered }) {
     const skipDetail = window => window && (window[1] <= cutoff || contains(window));
     // If an existing interval reaches the cutoff, there is nothing to collect below its end.
     const bottom = covered.find(([lo, hi]) => lo <= cutoff && cutoff < hi)?.[1] ?? cutoff;
-    let earliestUpper = Infinity, gap = false, ordered = true, crossed = 0;
+    let earliestUpper = Infinity, gap = false, ordered = true;
     let proof = until;
     const edge = new Set();
     function finish(reason, issue, stop = issue || reason) {
@@ -61,21 +61,25 @@ export async function scanCoverage(io, { cutoff, until, covered }) {
         if (row.covered && contains(window)) skips.covered_interval = (skips.covered_interval || 0) + 1;
         if (cause !== "outside_type" && (!window || row.ambiguous || cause || (!recorded && !row.covered)
             || (recorded && (recorded[0] >= window[1] || recorded[1] <= window[0])))) gap = true;
-        if (!cause && window && !row.pinned) {
-            if (window[0] >= earliestUpper) {
-                ordered = false;
-                crossed = 0;
-            }
-            earliestUpper = Math.min(earliestUpper, window[1]);
-            if (ordered && !gap) {
-                if (window[1] <= bottom && row.identity && !edge.has(row.identity)) {
-                    edge.add(row.identity);
-                    crossed++;
-                }
+        // Reaching the requested boundary and proving full coverage are separate decisions.
+        // Anonymous cards below the boundary can still establish where to stop from their list fingerprints.
+        if (!row.pinned && cause !== "outside_type") {
+            if (!window || window[1] > bottom) {
+                edge.clear();
+            } else if (!cause) {
+                const key = row.identity ? "event:" + row.identity : row.listKey ? "card:" + row.listKey : null;
+                if (key) edge.add(key);
             }
         }
+        if (!cause && window && !row.pinned) {
+            if (window[0] >= earliestUpper) ordered = false;
+            earliestUpper = Math.min(earliestUpper, window[1]);
+        }
+        if (row.batchEnd && edge.size >= 2)
+            return gap || !ordered
+                ? finish("incomplete", undefined, "boundary_unverified")
+                : finish(bottom > cutoff ? "checkpoint" : "date_boundary");
         if (row.batchEnd && !gap && ordered) {
-            if (crossed >= 2) return finish(bottom > cutoff ? "checkpoint" : "date_boundary");
             if (earliestUpper > bottom) proof = Math.min(until, earliestUpper);
         }
     }
