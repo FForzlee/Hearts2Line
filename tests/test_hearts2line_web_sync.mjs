@@ -86,8 +86,7 @@ try {
         });
         assert.ok(layout.outer <= layout.width);
         if (width >= 976) {
-            assert.ok(layout.searchRight < layout.summaryLeft);
-            assert.equal(layout.summaryRight - layout.summaryLeft, 280);
+            assert.ok(layout.summaryRight < layout.searchLeft);
         } else {
             assert.ok(layout.summaryBottom <= layout.searchTop);
             assert.equal(layout.summaryLeft, layout.searchLeft);

@@ -91,7 +91,7 @@ async function checkNotebook(page) {
   assert.equal(await cards.filter({ hasText: "窗口外样本" }).count(), 0);
 
   assert.deepEqual(await reply.evaluate(card => Array.from(card.children, child => child.className || child.tagName)),
-    ["HEADER", "context-quote", "artist-copy"]);
+    ["HEADER", "artist-copy", "context-quote"]);
   assert.equal(await reply.getByRole("heading", { name: "Stella" }).isVisible(), true);
   assert.equal(await quote.getByRole("heading", { name: "被回复的原评论" }).isVisible(), true);
   assert.equal(await quote.getByText("仅存部分原文", { exact: true }).isVisible(), true);
@@ -129,8 +129,8 @@ async function checkNotebook(page) {
     const layout = await page.evaluate(() => ({
       width: document.documentElement.scrollWidth,
       clipped: [...document.querySelectorAll(".card")].some(card => card.scrollWidth > card.clientWidth),
-      ian: getComputedStyle(document.querySelector('[data-member="ian"] h3'), "::before").backgroundColor,
-      stella: getComputedStyle(document.querySelector('[data-member="stella"] h3'), "::before").backgroundColor,
+      ian: getComputedStyle(document.querySelector('[data-member="ian"] h3')).color,
+      stella: getComputedStyle(document.querySelector('[data-member="stella"] h3')).color,
     }));
     assert.ok(layout.width <= width && !layout.clipped);
     assert.notEqual(layout.ian, layout.stella);
@@ -276,8 +276,9 @@ async function checkGroupedLayout(page, home) {
     assert.equal(await page.locator(".top h1").textContent(), "动态手记");
     assert.equal(await page.locator(".top").getByRole("button", { name: "退出服务" }).isVisible(), true);
     if (wide) {
-      assert.ok(layout.reading.right < layout.panel.left);
-      assert.ok(layout.panel.width >= 260 && layout.panel.width <= 300);
+      assert.ok(layout.panel.right < layout.reading.left);
+      assert.equal(layout.panel.width, layout.header.width);
+      assert.equal(layout.reading.top, layout.header.top);
     } else {
       assert.ok(layout.panel.bottom <= layout.reading.top);
       assert.equal(layout.panel.left, layout.reading.left);
@@ -296,13 +297,6 @@ async function checkGroupedLayout(page, home) {
   await page.setViewportSize({ width: 1320, height: 495 });
   await page.locator(".timeline-day").first().evaluate(day => scrollTo(0, scrollY + day.getBoundingClientRect().top + 90));
   assert.equal(await page.locator(".day-heading").first().evaluate(node => node.getBoundingClientRect().top), 0);
-  assert.ok(await check.evaluate(node => node.getBoundingClientRect().top > 0 && node.getBoundingClientRect().top < 20));
-  await check.focus();
-  await page.keyboard.press("End");
-  await page.waitForFunction(() => {
-    const panel = document.querySelector(".sync-panel");
-    return panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 2 && panel.scrollTop > 0;
-  }, undefined, { timeout: 4000 });
 
   await page.setViewportSize({ width: 408, height: 1280 });
   await page.goto(home);

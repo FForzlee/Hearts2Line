@@ -494,8 +494,8 @@ class CloudState:
                 <button class="quiet" type="submit"{disabled}>重试加载</button>
               </form>''' if self.load_failed else ""
             panel = f'''<aside class="sync-panel" aria-label="云端阅读状态">
-              <strong>{mode} · GitHub main</strong>{version}{notice}
-{retry_load}{controls}{upload}{retained}</aside>'''
+              {notice}{retry_load}{controls}{upload}{retained}
+              <div class="cloud-source"><span>{mode} · GitHub main</span>{version}</div></aside>'''
             return layout(inner, token, panel, cloud=True, loading=self.loading, cloud_checks=self.collector is not None,
                           quit_action="/quit" + return_target(query)[1:])
 

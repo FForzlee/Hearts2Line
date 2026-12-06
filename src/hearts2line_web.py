@@ -89,8 +89,8 @@ def filter_form(form, members):
     return f"""
     <form id="reader-search" class="filters" role="search" action="/" method="get"{searching}>
       <div class="search-row">
-        <label class="search-query">搜索正文<input type="search" name="q" value="{value('q')}" placeholder="输入原文关键词"></label>
-        <label>成员<select name="member">{member_options}</select></label>
+        <label class="search-query"><span class="sr-only">搜索正文</span><input type="search" name="q" value="{value('q')}" placeholder="搜索原文"></label>
+        <label><span class="sr-only">成员</span><select name="member">{member_options}</select></label>
         <button class="primary" type="submit">搜索</button>
       </div>
       <div class="filter-tools">
@@ -198,16 +198,19 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
                         f'{"帖子" if k == "post" else "评论及回复"}</label> '
                         for m, k in LISTS)
         choices = f'<fieldset><legend>本次检查</legend>{boxes}</fieldset><script defer src="/check-selection.js"></script>'
-    content = f"""
+    form = f"""
         <form method="post" action="{target}">
           <input type="hidden" name="token" value="{escape(token)}">
           <input type="hidden" name="generation" value="{job.generation}">
           {choices}<button class="primary" type="submit"{disabled}>检查新动态</button>
-        </form>
-      {progress}{summary}{warning}{rows_html}{poll}"""
+        </form>"""
+    status = f"{progress}{summary}{warning}{rows_html}{poll}"
     if cloud:
-        return '<section aria-label="检查新动态">' + content + '</section>'
-    return f'<aside class="sync-panel" aria-label="检查新动态" tabindex="0">{content}</aside>'
+        return f'''<section aria-label="检查新动态">
+          <details class="check-control"><summary>检查新动态</summary>{form}</details>
+          {status}
+        </section>'''
+    return f'<aside class="sync-panel" aria-label="检查新动态" tabindex="0">{form}{status}</aside>'
 
 
 def layout(inner, token, panel, *, cloud=False, loading=False, cloud_checks=False, quit_action="/quit"):
@@ -221,11 +224,13 @@ def layout(inner, token, panel, *, cloud=False, loading=False, cloud_checks=Fals
 <title>Hearts2Line · 动态手记{title}</title><link rel="stylesheet" href="/reading.css"><link rel="icon" href="/favicon.ico">
 {reading_script}{reload_page}
 </head><body><a class="skip" href="#reading">跳到时间线</a>
-<header class="top"><div class="top-inner"><div class="identity"><a href="/">Hearts2Line</a>
-<h1>动态手记</h1><p>Ian 与 Stella · {since.year} 年 {since.month} 月 {since.day} 日起的已存动态</p></div>
-<form method="post" action="{escape(quit_action)}"><input type="hidden" name="token" value="{escape(token)}"><button class="quiet" type="submit">退出服务</button></form></div></header>
-<main class="workspace">{panel}<div id="reading" class="reading-column" tabindex="-1">{inner}</div></main>
-<footer class="foot">{mode} · 日期采用 UTC+8</footer></body></html>"""
+<main class="workspace"><div class="site-column">
+<header class="top"><div class="identity"><p>Ian &amp; Stella</p>
+<h1 class="sr-only">动态手记</h1><a class="wordmark" href="/">Hearts<span>2</span>Line</a></div>
+<span class="site-graphic" aria-hidden="true"><i></i><i></i><i></i></span>
+<form class="exit-form" method="post" action="{escape(quit_action)}"><input type="hidden" name="token" value="{escape(token)}"><button class="quiet" type="submit">退出服务</button></form></header>
+{panel}</div><div id="reading" class="reading-column" tabindex="-1">{inner}</div></main>
+<footer class="foot">{mode} · {since.year} 年 {since.month} 月 {since.day} 日起的已存动态 · 日期采用 UTC+8</footer></body></html>"""
 
 
 def marked_text(text, query):
@@ -358,7 +363,7 @@ def event_card(store, row, query, show_date, root_url, *, cloud=False):
       <article class="entry card" data-event-id="{row['id']}" data-kind="{row['kind']}" data-member="{escape(row['member_key'])}">
         <header><h3>{escape(row["display_name"])}</h3><span class="kind">{KINDS[row["kind"]]}</span>
         <span class="event-time">{time_html}</span></header>
-        {lead}{body}{links_html}
+        {body}{lead}{links_html}
       </article>"""
 
 
