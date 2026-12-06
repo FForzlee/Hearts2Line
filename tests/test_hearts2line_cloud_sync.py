@@ -4,7 +4,7 @@ from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from hashlib import sha256
 from io import BytesIO
@@ -24,11 +24,12 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 from hearts2line_archive import FORMAT, HOSTS, MANIFEST, encode, memory_shards
-from hearts2line_cloud import BRANCH, COMMIT_URL, REPOSITORY, CloudServer, GitHubArchive, reopen
+from hearts2line_cloud import BRANCH, COMMIT_URL, REPOSITORY, CloudServer, CloudState, GitHubArchive, reopen
 from hearts2line_cloud_sync import COLLECTION_IDLE_SECONDS, TOKEN_ENV, GitHubWriter, collect_online
 from hearts2line_data import Body, Event as Activity, Page, Store
 from hearts2line_sync import MEMBERS, account_scope, save
-from hearts2line_web_sync import LISTS, read_summary, write_summary, CheckSummary
+from hearts2line_web import sync_panel
+from hearts2line_web_sync import LISTS, RESULTS, read_summary, write_summary, CheckSummary
 from hearts2line_worker import collection_worker
 from tests import test_hearts2line_cloud as reading_tests
 from tests.test_hearts2line_cloud import FIRST, SECOND, request
@@ -221,7 +222,7 @@ class MockRemote:
                 del result[item["path"].removeprefix("archive/")]
             for item in changes["additions"]:
                 result[item["path"].removeprefix("archive/")] = b64decode(item["contents"], validate=True)
-            self.version = SECOND if not self.commits else "4" * 40
+            self.version = SECOND if not self.commits else f"{3 + len(self.commits):x}" * 40
             self.versions[self.version] = result
             self.commits.append(call)
             if self.lost_receipt:
@@ -581,6 +582,147 @@ class CloudSyncTests(TestCase):
         self.assertIn("本次未选择", page)
         self.assertNotIn("重试加载", page)
         self.assertEqual(self.remote.commits, [])
+
+    @skipUnless(which("node"), "Node is needed for the offline incremental scanner")
+    def test_old_since_backfills_selected_lists_independently_after_interruptions(self):
+        now = datetime(2026, 12, 6, 10, tzinfo=timezone.utc)
+        old_heads = {"ian:post": "post:0-80003", "ian:comment": "reply:0-80002",
+                     "stella:post": "post:0-80004", "stella:comment": "reply:0-80012"}
+        mark_path = self.cloud.state.mark_path
+        old_marks = {"version": FIRST, "since": "2026-12-04", "heads": old_heads}
+        mark_path.write_text(json.dumps(old_marks), encoding="utf-8")
+        legacy_row = (0, 0, 0, 0, 0, "已覆盖至 12 月 4 日")
+        write_summary(self.summary, CheckSummary("complete", now, (legacy_row,) * 4))
+        scan = """
+import { scanIncrement } from './src/hearts2line_increment.mjs';
+import { readFileSync } from 'node:fs';
+const { fixtures, previous } = JSON.parse(readFileSync(0, 'utf8'));
+let reads = 0;
+const result = await scanIncrement({
+    open: async () => ({}),
+    read: async index => { reads++; return fixtures[index] || { end: true }; },
+}, 'comment', previous);
+console.log(JSON.stringify({ ...result, reads }));
+"""
+        calls = []
+        interruption = None
+
+        def collector(heads, *, selected):
+            (pair,) = selected
+            member, kind = pair
+            key = ":".join(pair)
+            base = 80002 if member == "ian" else 80012
+            old_reply = dict(record(member, kind), independent_reply_id=f"0-{base}")
+
+            def reply(delta, day, instant):
+                return dict(old_reply, independent_reply_id=f"0-{base + delta}", day=f"2026-12-{day}",
+                            instant=instant, body=f"虚构同帖回复 {delta}")
+
+            fixtures = [
+                dict(record=old_reply, batchEnd=True),
+                dict(record=reply(1, "03", "2026-12-03T23:59:00+08:00")),
+                dict(record=reply(2, "03", "2026-12-02T16:00:00Z"), batchEnd=True),
+                dict(record=reply(3, "02", "2026-12-02T23:59:00+08:00")),
+                dict(record=reply(4, "02", "2026-12-02T23:58:00+08:00"), batchEnd=True),
+            ]
+            if interruption == "tail_unverified":
+                fixtures[2:] = [dict(boundary=interruption)]
+            elif interruption:
+                fixtures[2:] = [dict(issue=interruption, stop=True)]
+            batch = json.loads(subprocess.run(
+                [which("node"), "--input-type=module", "-e", scan],
+                input=json.dumps({"fixtures": fixtures, "previous": heads.get(key)}),
+                capture_output=True, encoding="utf-8", check=True, timeout=5,
+            ).stdout)
+            if interruption == "rate_limited":
+                state._rate_limit("120")
+            records = batch["records"]
+            calls.append((pair, heads, batch))
+            rows = round_report()["rows"]
+            for row in rows:
+                row["result"] = "not_selected"
+            rows[LISTS.index(pair)].update(result=batch.get("issue", "no_eligible"),
+                                          errors=int("issue" in batch))
+            return {"records": records, "rows": rows, "batches": [
+                dict(member=member, kind=kind, count=len(records), reason=batch["reason"], head=batch["head"],
+                     stop=batch["stop"], skips=batch["skipReasons"], finished_at=now.isoformat())
+            ]}
+
+        def reopen_fixture():
+            fresh = CloudState(self.source, collector=collector, writer=self.cloud.state.writer,
+                               summary_path=self.summary, clock=lambda: now)
+            self.addCleanup(fresh.close)
+            fresh._refresh(None)
+            return fresh
+
+        def check(pair):
+            state.start_check(state.check.generation, (pair,))
+            deadline = monotonic() + 5
+            while state.status()["checking"] or state.status()["uploading"]:
+                self.assertLess(monotonic(), deadline)
+                sleep(.01)
+            self.assertIsNotNone(state.check.latest)
+            return state.check.latest.rows[LISTS.index(pair)]
+
+        ian, stella = LISTS[1], LISTS[3]
+        state = reopen_fixture()
+        panel = sync_panel("fixture", {}, state.check, cloud=True)
+        self.assertIn("覆盖至 12 月 3 日零点", panel)
+        self.assertIn("已覆盖至 12 月 4 日", panel)
+        self.assertIn("已完成 4 / 4", panel)
+
+        interruption = "page_budget_exhausted"
+        self.assertEqual(check(ian), (1, 0, 1, 0, 1, RESULTS[interruption]))
+        self.assertEqual(calls[-1][:2], (ian, {}))
+        self.assertEqual(json.loads(mark_path.read_text(encoding="utf-8")), old_marks)
+        self.assertNotIn(ian, state.recent_checks)
+
+        interruption = None
+        self.assertEqual(check(ian), (1, 0, 2, 0, 0, RESULTS["date_boundary"]))
+        self.assertEqual(calls[-1][2]["reads"], 5)
+        self.assertEqual(json.loads(mark_path.read_text(encoding="utf-8")), {
+            "version": self.remote.version, "since": "2026-12-03", "heads": {"ian:comment": old_heads["ian:comment"]},
+        })
+
+        state.close()
+        state = reopen_fixture()
+        interruption = "rate_limited"
+        self.assertEqual(check(stella), (2, 0, 0, 0, 1, RESULTS[interruption]))
+        self.assertEqual(calls[-1][:2], (stella, {"ian:comment": old_heads["ian:comment"]}))
+        self.assertNotIn(stella, state.recent_checks)
+        self.assertEqual(state._marks(self.remote.version), {"ian:comment": old_heads["ian:comment"]})
+        state.close()
+        state = reopen_fixture()
+        before = len(calls)
+        check(stella)
+        self.assertEqual(len(calls), before)
+
+        now += timedelta(seconds=120)
+        interruption = "tail_unverified"
+        self.assertEqual(check(stella), (0, 0, 2, 0, 1, RESULTS["incomplete"]))
+        self.assertNotIn(stella, state.recent_checks)
+        self.assertEqual(state._marks(self.remote.version), {"ian:comment": old_heads["ian:comment"]})
+
+        interruption = None
+        self.assertEqual(check(stella), (1, 0, 2, 0, 0, RESULTS["date_boundary"]))
+        self.assertEqual(state.upload_status, "saved")
+        self.assertEqual(calls[-1][2]["reads"], 5)
+        self.assertEqual(state._marks(self.remote.version), {key: old_heads[key] for key in ("ian:comment", "stella:comment")})
+        with state.lock:
+            replies = state.snapshot.store.db.execute(
+                "SELECT platform_event_id FROM events WHERE kind='reply' AND platform_event_id IS NOT NULL ORDER BY platform_event_id"
+            ).fetchall()
+            self.assertEqual([row[0] for row in replies], [
+                "0-80002", "0-80003", "0-80004", "0-80012", "0-80013", "0-80014",
+            ])
+
+        before = len(calls)
+        self.assertEqual(check(stella), (0, 0, 0, 0, 0, RESULTS["date_boundary"]))
+        self.assertEqual(len(calls), before)
+        now += timedelta(seconds=60)
+        for pair in (stella, ian):
+            self.assertEqual(check(pair), (0, 0, 1, 0, 0, RESULTS["checkpoint"]))
+            self.assertEqual(calls[-1][2]["reads"], 1)
 
     def test_worker_pipe_has_no_database_or_github_credential(self):
         update = worker_progress("ian", "comment", "restore", 12)

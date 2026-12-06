@@ -109,7 +109,16 @@ async function visibleSoon(locator, timeout = 5500) {
     return locator.first().waitFor({ state: "visible", timeout }).then(() => true, () => false);
 }
 
-async function clickCard(page, card, kind) {
+const budgetExhausted = Symbol('detail budget exhausted');
+async function clickCard(page, card, kind, budget = null) {
+    let commentButton;
+    if (kind === 'post') {
+        commentButton = card.locator(cls('post-module-_-footer')).getByRole('button', {
+            name: /^(?:comments?|评论|留言|댓글|コメント)(?:\s|\d|$)/i,
+        });
+        if (await commentButton.count() !== 1) return null;
+    }
+    if (budget && !budget.take('details')) return budgetExhausted;
     const before = page.url();
     const opened = page.waitForEvent("popup", { timeout: 5500 }).then(async (tab) => {
         try {
@@ -123,10 +132,6 @@ async function clickCard(page, card, kind) {
     const moved = page.waitForURL((url) => url.href !== before, { timeout: 5500 }).then(() => page);
     const transition = Promise.any([opened, moved]).catch(() => null);
     if (kind === "post") {
-        const commentButton = card.locator(cls("post-module-_-footer")).getByRole("button", {
-            name: /^(?:comments?|评论|留言|댓글|コメント)(?:\s|\d|$)/i,
-        });
-        if (await commentButton.count() !== 1) return null;
         await commentButton.click({ timeout: 4500 }).catch(() => {});
     } else {
         await card.click({ timeout: 4500, position: { x: 10, y: 10 } }).catch(() => {});
@@ -286,6 +291,7 @@ export async function cardHints(cards, kind) {
             text('[class~="profile-comment-item-content-_-date"]'),
             text('[class~="profile-comment-item-content-_-text"]'),
             text('[class~="profile-comment-item-parent-_-text"]'),
+            [...node.querySelectorAll('a[href]')].map(a => a.href).sort(),
         ];
     }), kind);
 }
@@ -314,7 +320,19 @@ export function profileCardRecord(memberId, preview, timing, address = null) {
         card_key: fingerprint, list_minute: clockMinute(clock), ...(reply ? { independent_reply_id: reply } : {}) };
 }
 
-export async function readActivityCard(page, card, kind, memberId, detectGate, includeReplies = false) {
+export function reusableArchiveRecord(archive, member, kind, record) {
+    const id = kind === 'post' ? /\/(\d+-\d+)$/.exec(record.url || '')?.[1]
+        : record.independent_reply_id || record.independent_comment_id;
+    const type = kind === 'comment' && record.independent_reply_id ? 'reply' : kind;
+    if (!id || !record.instant || !record.day || typeof record.body !== 'string') return false;
+    const old = archive?.[`${member}:${type}:${id}`];
+    if (!old?.complete || typeof old.body !== 'string' || old.url !== record.url || old.day !== record.day || old.body.trim() !== record.body.trim()
+            || Math.floor(Date.parse(old.instant) / 60000) !== Math.floor(Date.parse(record.instant) / 60000)) return false;
+    return type === 'post' || (typeof record.parent_text === 'string' && typeof old.parent === 'string'
+        && old.parent.trim() === record.parent_text.trim());
+}
+
+export async function readActivityCard(page, card, kind, memberId, detectGate, includeReplies = false, reuse = null) {
     const marked = await card.locator("[class*='secret_post']:visible").count();
     let lockedRecord = null;
     if (includeReplies && kind === "post" && new URL(page.url()).pathname === new URL(activityUrl(memberId, kind)).pathname) {
@@ -331,6 +349,19 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
     }
     if (marked && listPostUrl) return { record: { ...lockedRecord, url: listPostUrl } };
     if (marked && !lockedRecord && !(includeReplies && kind === "comment")) return { skipped: "restricted" };
+    if (reuse && kind === 'post' && !marked && listPostUrl) {
+        const text = await readText(card, cls('line-clamp-node-view-_-container'));
+        const timing = await evidence(card, cls('avatar-decorator-_-subtitle'));
+        const publication = renderedDate(timing);
+        const clock = timing && clockParts(timing.label);
+        const minute = clockMinute(clock);
+        const media = await card.locator('img, video, [class*="media" i], [class*="photo" i]').count();
+        const instant = publication?.instant || (minute !== null && publication?.day
+            ? publication.day + 'T' + String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0') + ':00+08:00' : null);
+        const record = {author_id: memberId, url: listPostUrl, body: text, ...publication, instant};
+        if (!media && reusableArchiveRecord(reuse.archive, reuse.member, kind, record))
+            return {record: {...record, archive_reuse: true}};
+    }
     let preview, profileName, cardRecord;
     if (kind === "comment") {
         profileName = await readText(page, cls("profile-info-description-v2-_-profile_name"));
@@ -347,11 +378,23 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
                 return officialActivityUrl(url.href, "comment");
             });
             cardRecord = profileCardRecord(memberId, preview, preview.timing, links.length === 1 ? links[0] : null);
-            if (cardRecord && (marked || cardRecord.independent_reply_id)) return { record: cardRecord };
+            let reuseRecord = cardRecord;
+            if (cardRecord && !cardRecord.independent_reply_id && links.length === 1) {
+                const explicit = await card.getAttribute('data-comment-id');
+                const explicitKind = await card.getAttribute('data-event-kind');
+                const id = officialActivityUrl(cardRecord.url || origin, 'comment')?.id;
+                if (id && explicitKind === 'comment' && explicit === id && !new URL(links[0]).searchParams.has('anchor'))
+                    reuseRecord = {...cardRecord, independent_comment_id: id};
+            }
+            if (reuseRecord && reuse && reusableArchiveRecord(reuse.archive, reuse.member, kind, reuseRecord))
+                return {record: {...reuseRecord, archive_reuse: true}};
+            const knownReply = cardRecord?.independent_reply_id && reuse?.archive?.[`${reuse.member}:reply:${cardRecord.independent_reply_id}`];
+            if (cardRecord && (marked || (cardRecord.independent_reply_id && !knownReply))) return { record: cardRecord };
         }
     }
     if (marked && !lockedRecord) return { skipped: "restricted" };
-    const detailPage = await clickCard(page, card, kind).catch(() => null);
+    const detailPage = await clickCard(page, card, kind, reuse?.budget).catch(() => null);
+    if (detailPage === budgetExhausted) return {issue:'detail_budget_exhausted', stop:true};
     try {
         const current = detailPage || page;
         const target = officialActivityUrl(current.url(), kind);
@@ -363,6 +406,13 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
         }
         const gate = await detectGate(current);
         if (cardRecord && (!gate || gate === "post_password")) {
+            if (cardRecord.independent_reply_id && reuse?.archive?.[`${reuse.member}:reply:${cardRecord.independent_reply_id}`]) {
+                if (gate) return {issue: gate};
+                const child = await readThreadReply(current, memberId, preview, profileName, true);
+                if (!child || child.ambiguous || child.independent_reply_id !== cardRecord.independent_reply_id)
+                    return {issue: 'identity_unverified'};
+                return {record: {...cardRecord, ...child, card_preview: false}};
+            }
             if (cardRecord.independent_reply_id || !target || gate) return { record: cardRecord, passwordDialog: gate === "post_password" };
             // Plain thread URLs can describe either a top-level comment or a child reply.
             const detail = await readComment(current, target, memberId, profileName, preview);
@@ -370,7 +420,7 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
             if (child?.ambiguous || (detail.record && child)) return { record: cardRecord, ambiguous: true };
             if (detail.record) return { record: { ...(cardRecord.instant ? { instant: cardRecord.instant } : {}), ...detail.record,
                 card_key: cardRecord.card_key, list_minute: cardRecord.list_minute } };
-            if (child) return { record: { ...cardRecord, ...child, parent_text: child.parent_text || preview.rootText } };
+            if (child) return { record: { ...cardRecord, ...child, card_preview: false, parent_text: child.parent_text || preview.rootText } };
             return { record: cardRecord };
         }
         if ((gate === "post_password" || (marked && !gate)) && lockedRecord) {
@@ -400,6 +450,8 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
         }
         return { candidate: target.url, ...detail };
     } catch (error) {
+        if (cardRecord?.independent_reply_id && reuse?.archive?.[`${reuse.member}:reply:${cardRecord.independent_reply_id}`])
+            return {issue: 'detail_unavailable'};
         if (cardRecord) return { record: cardRecord };
         throw error;
     } finally {

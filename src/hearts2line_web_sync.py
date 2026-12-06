@@ -1,7 +1,7 @@
 """One manually requested, bounded check for the local reading service."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -16,13 +16,17 @@ from hearts2line_data import SINGAPORE
 
 LISTS = (("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment"))
 TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
+CHECK_SINCE = date(2026, 12, 3)
+CHECK_SINCE_LABEL = f"{CHECK_SINCE.month} 月 {CHECK_SINCE.day} 日"
+PREVIOUS_DATE_BOUNDARY = "已覆盖至 12 月 4 日"
 RESULTS = {
-    "checkpoint": "已查到上次位置", "date_boundary": "已覆盖至 12 月 4 日",
+    "checkpoint": "已查到上次位置", "date_boundary": f"已覆盖至 {CHECK_SINCE_LABEL}",
     "confirmed_end": "已查至列表末尾", "incomplete": "覆盖未完成",
     "inserted": "已保存", "updated": "已编辑", "duplicate": "已存且无变化",
     "empty_list": "首批为空", "no_eligible": "首批未发现合格记录",
     "login_required": "登录已过期或会话不可用", "account_verification": "官方页面要求验证",
     "rate_limited": "官方限流", "access_restricted": "官方页面受限", "post_password": "密码帖",
+    "page_budget_exhausted": "本轮翻页额度已用完", "detail_budget_exhausted": "本轮详情额度已用完",
     "community_members_only": "需要在项目专用窗口登录 Weverse，本轮已暂停（官方提示「仅供社区会员使用」）。",
     "unavailable": "官方页面暂不可用", "page_loading": "页面在等待时间内未就绪",
     "page_mismatch": "页面地址未确认",
@@ -97,7 +101,7 @@ def run_online_sync(database):
 
 
 FINISHED_STATES = {"complete", "paused", "failed"}
-RESULT_LABELS = frozenset(RESULTS.values()) | {
+RESULT_LABELS = frozenset(RESULTS.values()) | {PREVIOUS_DATE_BOUNDARY} | {
     f'{RESULTS["login_required"]}（{evidence}）' for evidence in LOGIN_EVIDENCE.values()
 }
 

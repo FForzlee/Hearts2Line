@@ -9,8 +9,8 @@ const read = (rows, checkpoint, kind = "post") => scanIncrement({
     open: async () => ({}), read: async index => rows[index] ? {batchEnd:index === rows.length - 1, ...rows[index]} : {end:true}
 }, kind, checkpoint);
 
-test("UTC+8 bootstrap includes every Dec 4 item and ignores a pinned old entry", async () => {
-    const rows = [post(9,"02",{pinned:true}),post(8,"05"),post(7,"04"),post(6,"04"),post(4,"03"),post(3,"03")];
+test("UTC+8 bootstrap includes Dec 3 and ignores a pinned old entry", async () => {
+    const rows = [post(9,"01",{pinned:true}),post(8,"05"),post(7,"03"),post(6,"03"),post(4,"02"),post(3,"02")];
     for (const marker of [null, "post:1-999"]) {
         const first = await read(rows, marker);
         assert.equal(first.reason,"date_boundary");
@@ -20,6 +20,25 @@ test("UTC+8 bootstrap includes every Dec 4 item and ignores a pinned old entry",
     const second = await read([post(10,"06"),...rows],"post:1-8");
     assert.equal(second.reason,"checkpoint");
     assert.deepEqual(second.records, [post(10,"06"), ...rows.slice(1,4)].map(r => r.record));
+});
+
+test("reply publication time places both ends of Dec 3 inside the UTC+8 window", async () => {
+    const reply = (id, instant) => ({
+        record: {
+            url: "https://weverse.io/hearts2hearts/fanpost/1-2/comment/1-3",
+            independent_reply_id: "1-" + id, instant,
+        },
+    });
+    const rows = [
+        reply(8, "2026-12-03T23:59:00+08:00"),
+        reply(7, "2026-12-03T00:00:00+08:00"),
+        reply(6, "2026-12-02T16:00:00Z"),
+        reply(5, "2026-12-02T23:59:00+08:00"),
+        reply(4, "2026-12-02T15:58:00Z"),
+    ];
+    const result = await read(rows, null, "comment");
+    assert.equal(result.reason, "date_boundary");
+    assert.deepEqual(result.records, rows.slice(0, 3).map(row => row.record));
 });
 
 test("same parent replies are identified separately and the overlap is reread for edits", async () => {
@@ -64,7 +83,7 @@ test("uncertain tail, interruption, budget, and shifted prefix never prove cover
         assert.equal(result.reason,"incomplete");
         assert.equal(result.records.length,1);
     }
-    const result = await read([post(4,"05"),post(3,"03"),post(2,"04"),{issue:"date_unverified"},{end:true}],null);
+    const result = await read([post(4,"05"),post(3,"02"),post(2,"04"),{issue:"date_unverified"},{end:true}],null);
     assert.equal(result.records.length,2);
     assert.equal(result.reason,"incomplete");
 });
@@ -78,7 +97,7 @@ test("browser scans a second rendered batch with independent level-one identitie
     const browser = await chromium.launch({channel:"chrome", headless:true});
     try {
         const context = await browser.newContext({timezoneId:"Asia/Singapore", viewport:{width:800,height:400}});
-        const days = ["02","05","04","04","03","03"];
+        const days = ["01","05","04","03","02","02"];
         function date(i) { return "2026. 12. " + days[i] + ". 08:15"; }
         function card(i) {
             return '<div style="height:280px" class="profile-comment-item-_-wrap" data-pinned="' + (i===0) +
@@ -120,7 +139,7 @@ test("browser scans a second rendered batch with independent level-one identitie
 });
 
 test("outside cards preserve old-date evidence until a verified batch boundary", async () => {
-    const oldA = post(8,"03"), oldB = post(7,"03");
+    const oldA = post(8,"02"), oldB = post(7,"02");
     const result = await read([oldA, {skipped:"outside_type"}, oldB, {skipped:"outside_type", batchEnd:true},
         {boundary:"tail_unverified"}],null);
     assert.equal(result.reason,"date_boundary");
@@ -128,9 +147,9 @@ test("outside cards preserve old-date evidence until a verified batch boundary",
 });
 
 test("an in-window card after two old cards is saved and disorder forces continued scanning", async () => {
-    const later = post(6,"04");
-    const result = await read([post(8,"03"), post(7,"03"), {...later,batchEnd:true},
-        post(5,"02"), {...post(4,"01"),batchEnd:true}, {boundary:"page_budget"}],null);
+    const later = post(6,"03");
+    const result = await read([post(8,"02"), post(7,"02"), {...later,batchEnd:true},
+        post(5,"01"), {...post(4,"01"),batchEnd:true}, {boundary:"page_budget"}],null);
     assert.deepEqual(result.records,[later.record]);
     assert.equal(result.reason,"incomplete");
     assert.equal(result.stop,"page_budget");
@@ -153,7 +172,7 @@ test("identical visible replies without child IDs keep separate repeatable obser
     assert.equal(first.head, null);
 });
 
-test("delayed Stella comments with no Dec 4 activity and password dialog followed by two dated posts", {
+test("delayed Stella comments with no Dec 3 activity and password dialog followed by two dated posts", {
     skip: !process.env.HEARTS2LINE_BROWSER_SMOKE,
 }, async () => {
     const { createRequire } = await import("node:module");
@@ -168,14 +187,14 @@ test("delayed Stella comments with no Dec 4 activity and password dialog followe
         let navigations = 0;
         const io = {gate:visibleGate, navigate:async (tab,url) => {navigations++; await tab.goto(url);}};
         const comments = [1,2].map(n => '<div class="profile-comment-item-_-wrap"><a href="/hearts2hearts/artist/1-10/comment/1-20?anchor=2-'+n+'">link</a>'
-            + '<span class="profile-comment-item-content-_-date">2026. 12. 03. 09:15</span>'
+            + '<span class="profile-comment-item-content-_-date">2026. 12. 02. 09:15</span>'
             + '<span class="profile-comment-item-content-_-name">Stella</span>'
             + '<span class="profile-comment-item-content-_-text">reply '+n+'</span></div>').join("");
         const posts = '<dialog id="lock"><h2>Post password</h2></dialog>'
             + '<div class="profile-content-post-list-_-item"><div class="post-module-_-footer">'
             + '<button onclick="document.getElementById(&quot;lock&quot;).showModal()">Comments</button></div></div>'
             + [1,2].map(n => '<div class="profile-content-post-list-_-item"><a href="/hearts2hearts/artist/2-'+n+'">link</a>'
-                + '<span class="secret_post">locked</span><span class="avatar-decorator-_-subtitle">2026. 12. 03. 09:1'+(5-n)+'</span></div>').join("");
+                + '<span class="secret_post">locked</span><span class="avatar-decorator-_-subtitle">2026. 12. 02. 09:1'+(5-n)+'</span></div>').join("");
         await context.route("**/*", route => route.fulfill({contentType:"text/html; charset=utf-8",
             body:new URL(route.request().url()).search ? '<h2 class="profile-info-description-v2-_-profile_name">Stella</h2>'
                 + '<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",'+JSON.stringify(comments)+'),9000)</script>' : posts}));

@@ -1,8 +1,42 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectRound, runRound } from "../src/hearts2line_sync.mjs";
+import { collectRound, runRound, visibleGate, watchWeverseRateLimits } from "../src/hearts2line_sync.mjs";
+import { EventEmitter } from "node:events";
 
 const record = { body: "fictional activity" };
+
+test('a fictional Weverse subrequest 429 stops every remaining list', async () => {
+    const context = new EventEmitter();
+    const signals = [];
+    const interrupt = watchWeverseRateLimits(context, value => signals.push(value));
+    context.emit('response', {url: () => 'https://api.github.com/fictional', status: () => 429,
+        headers: () => ({'retry-after':'600'})});
+    assert.equal(interrupt(), null);
+    let reads = 0;
+    const rows = await runRound({}, null, null, {
+        recordPauses: false, checkSession: async () => null, interrupt,
+        discover: async () => {
+            reads++;
+            context.emit('response', {url: () => 'https://api.weverse.io/fictional', status: () => 429,
+                headers: () => ({'retry-after':'120'})});
+            return {record};
+        },
+        save: () => assert.fail('a limited result cannot be saved'),
+    });
+    assert.equal(reads, 1);
+    assert.deepEqual(signals, ['120']);
+    assert.deepEqual(rows.map(row => row.result), ['rate_limited', 'not_checked', 'not_checked', 'not_checked']);
+});
+
+test('an explicit fictional rate-limit notice signals the parent immediately', async () => {
+    const context = new EventEmitter();
+    const signals = [];
+    watchWeverseRateLimits(context, value => signals.push(value));
+    const page = {context: () => context, url: () => 'https://weverse.io/fixture',
+        locator: () => ({allTextContents: async () => ['Too many requests']})};
+    assert.equal(await visibleGate(page, true), 'rate_limited');
+    assert.deepEqual(signals, [null]);
+});
 
 test("bounded round counts an edit separately from a duplicate and includes restricted skips", async () => {
     const results = [{ inserted: 1, updated: 0 }, { inserted: 0, updated: 1 }, { inserted: 0, updated: 0 }];

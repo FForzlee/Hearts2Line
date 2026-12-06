@@ -1,6 +1,6 @@
 import { HARD_PAUSES } from "./hearts2line_backfill.mjs";
 
-const cutoff = "2026-12-04";
+const cutoff = "2026-12-03";
 function localDay(record) {
     if (record.instant) {
         const millis = Date.parse(record.instant);

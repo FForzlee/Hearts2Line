@@ -130,6 +130,7 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
                 : /^(?:没有评论|暂无评论|暫無留言|no comments(?: yet)?|댓글이 없습니다)[。.!]?$/i });
         let sawCard = false;
         for (let navigation = 0; navigation < 2; navigation++) {
+            if (restoring && io.budget && !io.budget.take('pages')) return {issue:'page_budget_exhausted'};
             const issue = await io.navigate(page, activityUrl(member, kind), true);
             if (issue === "page_loading" && navigation === 0) {
                 const gate = await io.gate(page, true);
@@ -214,7 +215,8 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
                 const marker = '[class*="pinned" i], [class*="pin-badge" i], [aria-label*="pinned" i], [title*="置顶"], [data-pinned="true"]';
                 return node.matches(marker) || Boolean(node.querySelector(marker));
             });
-            const result = await readActivityCard(page, card, kind, member, io.gate, incremental)
+            const reuse = incremental && (io.archive || io.budget) ? {archive: io.archive, member: io.member, budget: io.budget} : null;
+            const result = await readActivityCard(page, card, kind, member, io.gate, incremental, reuse)
                 .catch(() => ({ issue: "detail_unavailable" }));
             if (result.record && postMinute !== null) result.record.list_minute = postMinute;
             ready = before === page.url();

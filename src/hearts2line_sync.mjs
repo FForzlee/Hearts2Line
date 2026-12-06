@@ -4,7 +4,8 @@ import { runBounded } from "./hearts2line_backfill.mjs";
 import { activityUrl, discoverOne, listReadIssue } from "./hearts2line_rendered.mjs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { stdin, stdout } from "node:process";
@@ -18,6 +19,7 @@ const sourceDirectory = fileURLToPath(new URL(".", import.meta.url));
 const project = fileURLToPath(new URL("../", import.meta.url));
 const rateLimited = new WeakSet();
 const rateLimitedContexts = new WeakSet();
+const rateLimitNotifiers = new WeakMap();
 const loginEvidence = new WeakMap();
 
 function sessionKey(page) {
@@ -37,7 +39,13 @@ export function resolveBrowserSettings(env = process.env) {
         channel: env.HEARTS2LINE_BROWSER || "chrome",
     };
 }
-const sessionPauses = new Set(["login_required", "account_verification", "rate_limited", "access_restricted", "community_members_only"]);
+const sessionPauses = new Set(["login_required", "account_verification", "rate_limited", "access_restricted", "community_members_only", "page_budget_exhausted", "detail_budget_exhausted"]);
+
+const DEFAULT_COLLECTION_BUDGET = JSON.parse(readFileSync(new URL('./hearts2line_budget.json', import.meta.url), 'utf8'));
+export function createCollectionBudget(limits = DEFAULT_COLLECTION_BUDGET) {
+    const used = {pages: 0, details: 0};
+    return {limits, used, take(kind) { if (used[kind] >= limits[kind]) return false; used[kind]++; return true; }};
+}
 
 export function blockedResource(type, url) {
     const target = new URL(url);
@@ -94,7 +102,14 @@ export async function visibleGate(page, profile = false) {
     if (/captcha|verify (?:your identity|you are human|your account)|본인 인증|身份验证|账号验证/i.test(ui)) {
         return "account_verification";
     }
-    if (/too many requests|rate limit|요청이 너무 많|请求过多/i.test(ui)) return "rate_limited";
+    if (/too many requests|rate limit|요청이 너무 많|请求过多/i.test(ui)) {
+        const context = page.context?.();
+        if (context) {
+            rateLimitedContexts.add(context);
+            rateLimitNotifiers.get(context)?.(null);
+        }
+        return "rate_limited";
+    }
     if (await page.locator('[class*="LoginRequiredLayerView"]:visible').count()) {
         return requireLogin(page, "login_layer");
     }
@@ -207,6 +222,18 @@ function listenForRateLimit(page) {
             rateLimited.add(page);
         }
     });
+}
+
+export function watchWeverseRateLimits(context, onLimit = () => {}) {
+    rateLimitNotifiers.set(context, onLimit);
+    context.on('response', response => {
+        const host = new URL(response.url()).hostname;
+        if (response.status() === 429 && (host === 'weverse.io' || host.endsWith('.weverse.io'))) {
+            rateLimitedContexts.add(context);
+            onLimit(response.headers()['retry-after'] || null);
+        }
+    });
+    return () => rateLimitedContexts.has(context) ? 'rate_limited' : null;
 }
 
 async function initialActivityState(page, url, open, kind = "post") {
@@ -476,15 +503,15 @@ async function main() {
         }
         listenForRateLimit(page);
         if (background) {
-            context.on("response", (response) => {
-                const host = new URL(response.url()).hostname;
-                if (response.status() === 429 && (host === "weverse.io" || host.endsWith(".weverse.io"))) {
-                    rateLimitedContexts.add(context);
-                }
+            watchWeverseRateLimits(context, value => {
+                if (cloud) console.log(JSON.stringify({ rate_limit: value }));
             });
         }
         if (cloud) {
+            const budget = createCollectionBudget();
             const marks = JSON.parse(process.env.HEARTS2LINE_CHECKPOINTS || "{}");
+            const archive = process.env.HEARTS2LINE_ARCHIVE_INDEX
+                ? JSON.parse(await readFile(process.env.HEARTS2LINE_ARCHIVE_INDEX, 'utf8')) : {};
             const batches = [];
             const records = [];
             const selected = JSON.parse(process.env.HEARTS2LINE_SELECTED || "null") ?? undefined;
@@ -498,17 +525,19 @@ async function main() {
                 async discover(page, id, kind, navigate, gate) {
                     const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
                     const progress = (stage, count, step) => reportProgress(member, kind, stage, count, step);
-                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate, progress }, 20, kind, true),
+                    const batch = await scanIncrement(historyPage(page, id, { navigate, gate, progress, archive, member, budget }, 20, kind, true),
                         kind, marks[member + ":" + kind]);
                     records.push(...batch.records.map(record => ({ ...record, member, kind })));
                     batches.push({ member, kind, reason: batch.reason, head: batch.head, count: batch.records.length,
-                        stop: batch.stop, skips: batch.skipReasons });
+                        stop: batch.stop, skips: batch.skipReasons, finished_at: new Date().toISOString() });
                     return { issue: batch.issue, skipped: batch.skipped };
                 },
                 interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
             });
             if (cancelled) return 1;
-            console.log(JSON.stringify({ ...round, records, batches }));
+            if (round.rows.some(row => row.result === "rate_limited") && !rateLimitedContexts.has(context))
+                console.log(JSON.stringify({ rate_limit: null }));
+            console.log(JSON.stringify({ ...round, records, batches, budget: {used:budget.used, limits:budget.limits} }));
             return round.rows.some(row => row.paused > 0) ? 2 : 0;
         }
         const rounds = mode === "verify" ? 2 : 1;

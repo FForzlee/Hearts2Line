@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
 from hearts2line_data import SINGAPORE, WINDOW_START, Scope, Store
-from hearts2line_web_sync import LISTS, LOGIN_EVIDENCE, RESULTS, SyncJob, run_online_sync
+from hearts2line_web_sync import (CHECK_SINCE_LABEL, LISTS, LOGIN_EVIDENCE, PREVIOUS_DATE_BOUNDARY,
+                                 RESULTS, SyncJob, run_online_sync)
 
 LOOPBACK = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -33,6 +34,7 @@ FORM_LIMIT = 512
 SNIPPET_THRESHOLD = 300
 SNIPPET_CONTEXT = 85
 CHECKED_RESULTS = {RESULTS[key] for key in ("inserted", "updated", "duplicate", "empty_list", "no_eligible", "checkpoint", "date_boundary", "confirmed_end")}
+CHECKED_RESULTS.add(PREVIOUS_DATE_BOUNDARY)
 LOGIN_RESULTS = {RESULTS["login_required"], RESULTS["community_members_only"],
                  *(f'{RESULTS["login_required"]}（{reason}）' for reason in LOGIN_EVIDENCE.values())}
 STATIC = Path(__file__).with_name("hearts2line_web.css")
@@ -147,9 +149,7 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
     activity = "检查选中的列表" if cloud else "检查首批合格记录"
     progress = (f'<p role="status" data-sync-state="running">正在{activity}，仍可阅读{source}。</p>'
                 if running else "")
-    summary = "" if running else '<p>每个列表最多保存一条符合条件的动态。</p>'
-    if cloud and not running:
-        summary = "<p>首次从 12 月 4 日起检查，之后逐路查到上次位置。</p>"
+    summary = "" if running or cloud else '<p>每个列表最多保存一条符合条件的动态。</p>'
     rows_html = ""
     warning = ""
     if latest:
@@ -197,7 +197,9 @@ def sync_panel(token, query, job, *, cloud=False, enabled=True, selected=LISTS):
                         f'{" checked" if (m, k) in selected else ""}{disabled}> {MEMBERS[m]} '
                         f'{"帖子" if k == "post" else "评论及回复"}</label> '
                         for m, k in LISTS)
-        choices = f'<fieldset><legend>本次检查</legend>{boxes}</fieldset><script defer src="/check-selection.js"></script>'
+        choices = (f'<fieldset><legend>本次检查</legend>{boxes}</fieldset>'
+                   f'<p>每路首次检查覆盖至 {CHECK_SINCE_LABEL}零点（UTC+8，含当天），按艺人发言时间判断。'
+                   '补查完成后，逐路查到上次确认的位置。</p><script defer src="/check-selection.js"></script>')
     form = f"""
         <form method="post" action="{target}">
           <input type="hidden" name="token" value="{escape(token)}">

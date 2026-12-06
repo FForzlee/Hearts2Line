@@ -5,7 +5,7 @@ const RULES = {
     post: { initial: 3, next: 8 },
     comment: { initial: 5, next: 20 },
 };
-export const HARD_PAUSES = new Set(["login_required", "account_verification", "rate_limited", "access_restricted", "community_members_only"]);
+export const HARD_PAUSES = new Set(["login_required", "account_verification", "rate_limited", "access_restricted", "community_members_only", "page_budget_exhausted", "detail_budget_exhausted"]);
 const hash = (item) => createHash("sha256").update(JSON.stringify(item)).digest("hex");
 const samePrefix = (before, after) => before.every((hint, index) => hint === after[index]);
 
@@ -42,6 +42,7 @@ export async function openInitial(page, member, kind, io) {
 }
 
 export async function openNext(page, kind, before, io) {
+    if (io.budget && !io.budget.take('pages')) return {issue: 'page_budget_exhausted'};
     const cards = activityCards(page, kind);
     // Reaching the last rendered card triggers the site's own infinite scroll.
     await cards.nth(before.length - 1).evaluate((node) => {

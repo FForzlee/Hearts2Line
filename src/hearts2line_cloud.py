@@ -3,7 +3,8 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from time import monotonic
 from hashlib import sha256
@@ -23,12 +24,33 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import webbrowser
 
 from hearts2line_archive import ArchiveError, HOSTS, MANIFEST, load_shards, memory_shards, parse_manifest
-from hearts2line_cloud_sync import (COLLECTION_STAGES, TOKEN_ENV, BranchChanged, CollectionStalled,
+from hearts2line_cloud_sync import (COLLECTION_BUDGET, COLLECTION_STAGES, TOKEN_ENV, BranchChanged, CollectionStalled,
                                    GitHubWriter, UploadError, UploadUnconfirmed,
-                                   apply_round, batch_diagnostics, collect_online, prepare_change)
-from hearts2line_data import Store
+                                   apply_round, archive_candidates, batch_diagnostics, collect_online, prepare_change)
+from hearts2line_data import Store, SINGAPORE
 from hearts2line_web import LOOPBACK, ReadingHandler, layout, render_timeline, return_target, sync_panel
-from hearts2line_web_sync import LISTS as LIST_ORDER, RESULTS, CheckSummary, SyncStatus, read_summary, write_atomic, write_summary
+from hearts2line_web_sync import (CHECK_SINCE, LISTS as LIST_ORDER, RESULTS, CheckSummary, SyncStatus,
+                                 read_summary, write_atomic, write_summary)
+
+DEFAULT_RATE_LIMIT_SECONDS = 3600
+CHECK_REUSE_SECONDS = 60
+
+
+def rate_limit_deadline(value, now):
+    try:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+            try:
+                return now + timedelta(seconds=int(value.strip()))
+            except OverflowError:
+                return datetime.max.replace(tzinfo=timezone.utc) - timedelta(days=1)
+        if isinstance(value, str):
+            deadline = parsedate_to_datetime(value)
+            if deadline.tzinfo is not None and deadline > now:
+                return deadline.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return now + timedelta(seconds=DEFAULT_RATE_LIMIT_SECONDS)
+
 
 REPOSITORY = "FForzlee/Hearts2Line"
 BRANCH = "main"
@@ -41,7 +63,7 @@ IDENTITY = sha256(os.path.normcase(str(Path(__file__).resolve())).encode()).hexd
 def runtime_fingerprint():
     digest = sha256()
     for path in sorted(Path(__file__).parent.iterdir()):
-        if path.suffix in (".py", ".mjs", ".js", ".sql", ".css"):
+        if path.suffix in (".py", ".mjs", ".js", ".sql", ".css", ".json"):
             digest.update(path.name.encode() + b"\0" + sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -126,7 +148,7 @@ class GitHubArchive:
 
 
 class CloudState:
-    def __init__(self, source, collector=None, writer=None, summary_path=None):
+    def __init__(self, source, collector=None, writer=None, summary_path=None, *, clock=lambda: datetime.now(timezone.utc)):
         self.source = source
         self.lock = Lock()
         self.snapshot = None
@@ -134,7 +156,13 @@ class CloudState:
         self.loading = False
         self.load_failed = False
         self.closed = False
-        self.collector = partial(collector, progress=self._progress) if collector is collect_online else collector
+        self.collector = partial(collector, progress=self._progress, rate_limit=self._rate_limit) if collector is collect_online else collector
+        self.live_collector = collector is collect_online
+        self.clock = clock
+        self.rate_path = summary_path.with_suffix(".weverse-pause.json") if summary_path else None
+        self.rate_unreadable = False
+        self.rate_until = self._read_rate_limit()
+        self.rate_write_failed = False
         self.selected = LIST_ORDER
         self.progress_text = ""
         self.check_started = 0
@@ -150,6 +178,44 @@ class CloudState:
         self.upload_generation = 0
         self.upload_status = ""
         self.upload_error = ""
+        self.recent_checks = {}
+        self.online_selected = ()
+        self.reused_checks = {}
+        self.budget_message = ""
+
+    def _read_rate_limit(self):
+        if self.rate_path is None:
+            return None
+        try:
+            data = json.loads(self.rate_path.read_text(encoding="utf-8"))
+            value = datetime.fromisoformat(data["until"])
+            if value.tzinfo is None:
+                raise ValueError('Missing timezone')
+            return value.astimezone(timezone.utc)
+        except FileNotFoundError:
+            try:
+                self.rate_path.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                pass
+            self.rate_unreadable = True
+            return None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            self.rate_unreadable = True
+            return None
+
+    def _rate_limit(self, retry_after):
+        with self.lock:
+            deadline = rate_limit_deadline(retry_after, self.clock())
+            self.rate_until = max(self.rate_until, deadline) if self.rate_until else deadline
+            if self.rate_path:
+                try:
+                    self.rate_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_atomic(self.rate_path, {"until": self.rate_until.isoformat()})
+                    self.rate_write_failed = False
+                except OSError:
+                    self.rate_write_failed = True
 
     def start_refresh(self):
         with self.lock:
@@ -185,6 +251,8 @@ class CloudState:
                 else:
                     if replacement:
                         previous, self.snapshot = self.snapshot, replacement
+                        if previous is not None and previous.version != replacement.version:
+                            self.recent_checks.clear()
                         if previous:
                             previous.store.close()
                     self.load_failed = problem is not None
@@ -195,18 +263,39 @@ class CloudState:
         with self.lock:
             if (self.collector is None or self.closed or self.loading or self.snapshot is None
                     or self.check.state == "running" or generation != self.check.generation
-                    or self.pending is not None):
+                    or self.pending is not None or self.rate_unreadable or (self.rate_until and self.clock() < self.rate_until)):
                 return
             self.selected = selected
+            now = self.clock()
+            self.reused_checks = {pair: self.recent_checks[pair] for pair in selected
+                                  if pair in self.recent_checks and timedelta(0) <= now - self.recent_checks[pair][0] < timedelta(seconds=CHECK_REUSE_SECONDS)}
+            self.online_selected = tuple(pair for pair in selected if pair not in self.reused_checks)
+            for pair in self.online_selected:
+                self.recent_checks.pop(pair, None)
             self.progress_text = "正在启动浏览器并确认会话"
             self.check_started = monotonic()
             self.progress_at = self.check_started
             self.check = replace(self.check, generation=generation + 1, state="running")
             self.upload_status = self.upload_error = ""
+            self.budget_message = f"本轮翻页 0 / {COLLECTION_BUDGET['pages']} 次；详情 0 / {COLLECTION_BUDGET['details']} 次。"
+            if not self.online_selected:
+                rows, notes = self._merge_reused(tuple((0,0,0,0,0,RESULTS['not_selected']) for _ in LIST_ORDER), ('',)*4)
+                self._finish_check('complete', rows, notes)
+                return
             try:
                 Thread(target=self._check, args=(self.snapshot,), daemon=True).start()
             except RuntimeError:
                 self._finish_check("failed", ())
+
+    def _merge_reused(self, rows, notes):
+        rows, notes = list(rows), list(notes)
+        for i, pair in enumerate(LIST_ORDER):
+            if pair in self.reused_checks:
+                when, old = self.reused_checks[pair]
+                rows[i] = (0, 0, 0, 0, 0, old[-1])
+                notes[i] = ('复用上次完整检查结果，原检查时间：' + when.astimezone(SINGAPORE).strftime('%Y-%m-%d %H:%M:%S')
+                            + f'（UTC+8）；上次新增 {old[0]} 条，编辑 {old[1]} 条。本次新增和编辑均为 0。')
+        return tuple(rows), tuple(notes)
 
     def _finish_check(self, state, rows, diagnostics=()):
         self.progress_at = None
@@ -224,8 +313,9 @@ class CloudState:
         if self.mark_path:
             try:
                 raw = json.loads(self.mark_path.read_text(encoding="utf-8"))
+                # Positions only prove coverage for the cutoff used to record them.
                 if (isinstance(raw, dict) and raw.get("version") == version
-                        and raw.get("since") == "2026-12-04" and isinstance(raw.get("heads"), dict)):
+                        and raw.get("since") == CHECK_SINCE.isoformat() and isinstance(raw.get("heads"), dict)):
                     return {key: head for key, head in raw["heads"].items()
                             if isinstance(head, str) and re.fullmatch(r"(post|comment|reply):[0-9]+-[0-9]+", head)}
             except (ValueError, OSError):
@@ -236,7 +326,8 @@ class CloudState:
         if self.pending_marks is not None and self.mark_path:
             try:
                 self.mark_path.parent.mkdir(parents=True, exist_ok=True)
-                write_atomic(self.mark_path, {"version": version, "since": "2026-12-04", "heads": self.pending_marks})
+                write_atomic(self.mark_path, {"version": version, "since": CHECK_SINCE.isoformat(),
+                                              "heads": self.pending_marks})
             except OSError:
                 self.error = "检查位置未能保存，下次会重新核对。"
         self.pending_marks = None
@@ -283,7 +374,10 @@ class CloudState:
         state, rows = "failed", ()
         try:
             heads = self._marks(original.version)
-            report = self.collector(heads, selected=self.selected)
+            if self.live_collector:
+                report = self.collector(heads, selected=self.online_selected, archive=archive_candidates(original.store))
+            else:
+                report = self.collector(heads, selected=self.online_selected)
             with self.lock:
                 self.progress_text = "正在核对记录并整理归档"
                 self.progress_at = None
@@ -295,6 +389,29 @@ class CloudState:
             before, _ = memory_shards(staged)
             state, rows = apply_round(staged, report)
             diagnostics = batch_diagnostics(report)
+            diagnostics = diagnostics or ('',) * 4
+            now = self.clock()
+            recent = {}
+            next_heads = heads.copy()
+            for batch in report.get('batches', []):
+                pair = batch['member'], batch['kind']
+                row = report['rows'][LIST_ORDER.index(pair)]
+                if pair in self.online_selected and batch['reason'] in ('checkpoint', 'date_boundary', 'confirmed_end') and not row['errors']:
+                    key = ':'.join(pair)
+                    if batch['head']:
+                        next_heads[key] = batch['head']
+                    else:
+                        next_heads.pop(key, None)
+                    try:
+                        finished = datetime.fromisoformat(batch['finished_at'].replace('Z', '+00:00'))
+                        if finished.tzinfo and timedelta(0) <= now - finished < timedelta(seconds=CHECK_REUSE_SECONDS):
+                            recent[pair] = (finished, rows[LIST_ORDER.index(pair)])
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        pass
+            rows, diagnostics = self._merge_reused(rows, diagnostics)
+            budget = report.get('budget')
+            if budget:
+                self.budget_message = f"本轮翻页 {budget['used']['pages']} / {budget['limits']['pages']} 次；详情 {budget['used']['details']} / {budget['limits']['details']} 次。"
             change = prepare_change(staged, before, original.entries)
             counts = dict(original.counts)
             if change is not None:
@@ -313,19 +430,11 @@ class CloudState:
                 if self.closed:
                     return
                 self.snapshot = replace(original, store=staged, counts=counts)
+                self.recent_checks.update(recent)
                 staged = None
                 original.store.close()
-                if "batches" in report:
-                    for batch in report["batches"]:
-                        key = batch["member"] + ":" + batch["kind"]
-                        raw_row = next(row for row in report["rows"] if (row["member"], row["kind"]) ==
-                                       (batch["member"], batch["kind"]))
-                        if batch["reason"] != "incomplete" and not raw_row["errors"]:
-                            if batch["head"]:
-                                heads[key] = batch["head"]
-                            else:
-                                heads.pop(key, None)
-                    self.pending_marks = heads
+                if next_heads != heads or (change is not None and heads):
+                    self.pending_marks = next_heads
                 if change is not None:
                     self.pending = change
                     self.uploading = True
@@ -460,11 +569,21 @@ class CloudState:
             if self.error and snap:
                 notice += '<p>继续显示最近一次验证通过的版本。</p>'
             busy = self.loading or self.uploading or self.check.state == "running"
-            blocked = busy or self.pending is not None
+            paused = self.rate_unreadable or (self.rate_until and self.clock() < self.rate_until)
+            blocked = busy or self.pending is not None or paused
             disabled = " disabled" if blocked else ""
             mode = "云端阅读" if self.collector else "云端只读"
             controls = sync_panel(token, query, self.check, cloud=True, enabled=bool(snap) and not blocked,
                                   selected=self.selected if self.check.state == "running" else LIST_ORDER) if self.collector else ""
+            if self.rate_unreadable:
+                controls += '<p role="alert">无法读取限流状态，在线检查已暂停</p>'
+            elif paused:
+                local = self.rate_until.astimezone(SINGAPORE).strftime("%Y-%m-%d %H:%M:%S")
+                controls += f'<p role="status">Weverse 限流，四路检查已暂停；最早可在 {local}（UTC+8）刷新页面后手动再次检查。</p>'
+                if self.rate_write_failed:
+                    controls += '<p role="alert">暂停状态未能保存，重启后可能失效。</p>'
+            if self.budget_message:
+                controls += f'<p>{escape(self.budget_message)}</p>'
             tracking = self.check.state == "running" or self.uploading
             if tracking:
                 stage = "正在写回并确认 GitHub 归档" if self.uploading else self.progress_text

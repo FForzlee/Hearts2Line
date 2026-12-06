@@ -8,6 +8,8 @@ import json
 from queue import Empty
 import re
 from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -20,6 +22,7 @@ from hearts2line_worker import collection_worker
 
 
 COLLECTION_IDLE_SECONDS = 120
+COLLECTION_BUDGET = json.loads(Path(__file__).with_name('hearts2line_budget.json').read_text(encoding='utf-8'))
 COLLECTION_STAGES = {
     "startup": "正在启动专用浏览器",
     "preflight": "正在确认浏览器会话",
@@ -50,9 +53,54 @@ def progress_position(update, selected):
     return selected.index(pair), count, PROGRESS_ORDER[stage], step
 
 
-def collect_online(checkpoints=None, progress=None, selected=LISTS, *, worker=collection_worker,
+def archive_candidates(store):
+    """Only export independently identified records whose required data is present."""
+    candidates = {}
+    for row in store.db.execute("""SELECT * FROM events WHERE source='weverse' AND community='hearts2hearts'
+                                    AND platform_event_id IS NOT NULL"""):
+        key = ':'.join((row['member_key'], row['kind'], row['platform_event_id']))
+        candidates[key] = {'complete': False}
+        if (row['visibility'] != 'visible' or row['body_status'] != 'complete'
+                or not row['published_at_utc'] or not row['observed_date'] or not row['official_url']):
+            continue
+        if row['kind'] == 'post':
+            if store.db.execute('SELECT 1 FROM media_links WHERE event_id=?', (row['id'],)).fetchone():
+                continue
+            parent = None
+        else:
+            if not row['root_post_ref']:
+                continue
+            root = store.db.execute("""SELECT * FROM context WHERE source=? AND community=? AND kind='post'
+                                       AND platform_event_id=?""", (row['source'], row['community'], row['root_post_ref'])).fetchone()
+            if not root or root['visibility'] != 'visible' or root['body_status'] != 'complete':
+                continue
+            parent = root['body_text']
+            if row['kind'] == 'reply':
+                if not row['parent_comment_ref']:
+                    continue
+                parent_row = store.db.execute("""SELECT * FROM context WHERE source=? AND community=? AND kind='comment'
+                                                AND platform_event_id=? AND root_post_ref=?""",
+                                              (row['source'], row['community'], row['parent_comment_ref'], row['root_post_ref'])).fetchone()
+                if not parent_row or parent_row['visibility'] != 'visible' or parent_row['body_status'] != 'complete':
+                    continue
+                parent = parent_row['body_text']
+        candidates[key] = {'complete': True, 'body': row['body_text'], 'url': row['official_url'],
+                           'day': row['observed_date'], 'instant': row['published_at_utc'], 'parent': parent}
+    return candidates
+
+
+def collect_online(checkpoints=None, progress=None, selected=LISTS, *, rate_limit=None, archive=None, worker=collection_worker,
                    clock=monotonic, idle_timeout=COLLECTION_IDLE_SECONDS):
+    with TemporaryDirectory(prefix='hearts2line-check-') as directory:
+        path = Path(directory) / 'archive.json'
+        path.write_text(json.dumps(archive or {}, ensure_ascii=False), encoding='utf-8')
+        return _collect_online(checkpoints, progress, selected, rate_limit=rate_limit, archive_path=path,
+                               worker=worker, clock=clock, idle_timeout=idle_timeout)
+
+
+def _collect_online(checkpoints, progress, selected, *, rate_limit, archive_path, worker, clock, idle_timeout):
     command, environment = browser_command("sync", "--cloud")
+    environment['HEARTS2LINE_ARCHIVE_INDEX'] = str(archive_path)
     environment["HEARTS2LINE_CHECKPOINTS"] = json.dumps(checkpoints or {})
     environment["HEARTS2LINE_SELECTED"] = json.dumps([":".join(pair) for pair in selected])
     environment["HEARTS2LINE_MANAGED_WORKER"] = "1"
@@ -80,6 +128,10 @@ def collect_online(checkpoints=None, progress=None, selected=LISTS, *, worker=co
             message = json.loads(line)
             if report is not None or not isinstance(message, dict):
                 raise ValueError("Unexpected collection output")
+            if "rate_limit" in message:
+                if rate_limit:
+                    rate_limit(message["rate_limit"])
+                continue
             if "progress" in message:
                 update = message["progress"]
                 current = progress_position(update, selected)
@@ -152,6 +204,16 @@ def apply_batches(store, report):
         for record in records[offset:offset + count]:
             if (record["member"], record["kind"]) != key or "pause" in record:
                 raise ValueError("Invalid list membership")
+            if record.get('archive_reuse') is True:
+                kind = 'reply' if record.get('independent_reply_id') else key[1]
+                event_id = (record.get('independent_reply_id') or record.get('independent_comment_id')
+                            or record.get('url', '').rsplit('/', 1)[-1])
+                if not store.db.execute("""SELECT 1 FROM events WHERE source='weverse' AND community='hearts2hearts'
+                                           AND member_key=? AND kind=? AND platform_event_id=?""",
+                                        (key[0], kind, event_id)).fetchone():
+                    raise ValueError('Reused event missing from snapshot')
+                row['duplicate'] += 1
+                continue
             counts = save(store, record, cloud=True)
             row["inserted"] += counts["inserted"]
             row["updated"] += counts["updated"]
