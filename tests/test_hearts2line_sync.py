@@ -30,7 +30,7 @@ class SyncPrototypeTests(unittest.TestCase):
 
         return [
             row("ian", "post", "1-101"), row("ian", "comment", "1-102", "1-103"),
-            row("stella", "post", "2-201"), row("stella", "comment", "2-201", "2-202"),
+            row("ian", "post", "2-201"), row("ian", "comment", "2-201", "2-202"),
         ]
 
     def test_arbitrary_official_records_replay_and_reopen(self):
@@ -43,7 +43,7 @@ class SyncPrototypeTests(unittest.TestCase):
             )
             self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
             rows = store.timeline()
-            self.assertEqual({row["display_name"] for row in rows}, {"Ian", "Stella"})
+            self.assertEqual({row["display_name"] for row in rows}, {"Ian"})
             self.assertEqual([row["kind"] for row in rows].count("comment"), 2)
             for row in rows:
                 original = next(item for item in records if row["official_url"] == item["url"])
@@ -56,7 +56,7 @@ class SyncPrototypeTests(unittest.TestCase):
             self.assertEqual(len(history(reopened)["confirmed"]), 4)
             self.assertEqual(reopened.db.execute(
                 "SELECT count(*) FROM members WHERE platform_member_id IS NOT NULL"
-            ).fetchone()[0], 2)
+            ).fetchone()[0], 1)
 
     def test_profile_cards_reopen_without_duplicate_and_preserve_parent(self):
         base = dict(self.fixture()[1], day="2026-12-05", instant="2026-12-05T12:31:00+08:00",
@@ -192,7 +192,7 @@ class SyncPrototypeTests(unittest.TestCase):
 
     def test_same_thread_replies_use_separate_review_keys(self):
         url = "https://weverse.io/hearts2hearts/artist/2-181854981/comment/0-399032296"
-        notes = [dict(member="stella", kind="reply", review_key=key, url=url) for key in ("first", "second")]
+        notes = [dict(member="ian", kind="reply", review_key=key, url=url) for key in ("first", "second")]
         with self.store() as store:
             self.assertEqual([save(store, note)["inserted"] for note in notes], [1, 1])
             self.assertEqual(store.timeline(), [])

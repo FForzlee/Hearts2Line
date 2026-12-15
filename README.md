@@ -1,44 +1,53 @@
-# Hearts2Line
+# Hearts2Line V1.0
 
-Hearts2Line 是一个运行在 Windows 本机的私人 Weverse 动态阅读器，关注 Hearts2Hearts 成员 **Ian 和 Stella**。双击启动后，你可以在浏览器里阅读两人的动态原文、搜索以前看过的内容。已保存的原评论直接显示在回复正文上方。
+在 Windows 上阅读 Hearts2Hearts 成员 **Ian** 的 Weverse 帖子、评论和回复。支持原文搜索、按日期和类型筛选、按天折叠，以及浅色、深色和跟随系统三种主题。
 
-## CMD 文件速查
+**[下载单文件版 Hearts2Line.exe](https://github.com/FForzlee/Hearts2Line/releases/download/v1.0/Hearts2Line.exe)** · [查看发布说明和 SHA-256](https://github.com/FForzlee/Hearts2Line/releases/tag/v1.0)
 
-| 文件 | 什么时候用 |
+## 快速开始
+
+1. 在 Windows 10 或 11 x64 上双击 `Hearts2Line.exe`。首次运行会自动展开依赖，后续启动复用缓存。无需安装 Python、Node.js 或 Playwright。程序尚未签名，建议从本仓库的 Releases 下载并核对校验值。
+2. 启动后程序从 GitHub 加载归档到内存。只阅读无需登录或令牌。加载失败时检查网络，再点「重试加载」。
+3. 需要检查新动态时，先点「账号登录」。在专用 Chrome 或 Edge 窗口完成登录，看到 Ian 动态后保持窗口打开，回到程序点确定保存会话。
+4. 展开「检查新动态」，勾选帖子和评论（含回复），手动开始检查。两项默认全选，依次执行。按日期或关键词浏览已保存内容不会触发采集。
+
+运行需要 .NET Framework 4.8、Microsoft Edge WebView2 运行时。登录和检查还需 Chrome 或 Edge。窗口跟随显示器的 DPI 缩放。
+
+## 数据保存与隐私
+
+- **云端归档** 默认读取 [FForzlee/Hearts2Line 的 main 分支](https://github.com/FForzlee/Hearts2Line/tree/main/archive)。只展示 Ian 动态，历史记录和关联上文保留。主要保存文字和官方链接，图片及视频可到原页面查看。
+- **写入权限** 只有具备目标仓库写权限的用户才能保存云端变更。请在「设置」填写仅授权目标仓库、具有 Contents 读写权限的 GitHub 令牌并重启。环境变量 `HEARTS2LINE_GITHUB_TOKEN` 优先。桌面版保存的令牌由当前 Windows 用户加密保护。请勿分享令牌或浏览器资料。
+- **自动写回** 手动检查发现变化时，程序会尝试把归档提交到该仓库。内容按仓库可见性对外提供。没有写入权限时请勿依赖云端保存。上传失败请保留窗口并点「重试上传」，放弃并退出会丢失未上传的变更。
+- **检查进度** 默认从 2026 年 12 月 1 日零点（UTC+8）开始，最早日期和浏览器可在「设置」修改，重启生效。再次检查会复用已确认的覆盖区间。遇到限流、登录过期或验证要求时会暂停，请按页面提示处理。
+
+## 更新与故障排查
+
+先确认没有待上传内容并退出旧程序，再替换单文件 EXE。沿用原电脑、Windows 用户和浏览器即可复用本机登录资料与检查进度。网站会话过期时需要重新登录。复制 EXE 到其他电脑不会携带个人数据。
+
+| 位置 | 用途 |
 | --- | --- |
-| `Hearts2Line.cmd` | **平时双击这个。** 从 GitHub 加载动态到网页，手动点「检查新动态」后才访问 Weverse。 |
-| `账号登录.cmd` | 首次登录或登录过期时，打开项目专用 Chrome。登录成功后回命令窗口按 Enter 保存会话。 |
-| `src/hearts2line_python.cmd` | 内部辅助脚本，为其他入口查找和检查 Python 环境，平时无需单独运行。 |
+| `%LOCALAPPDATA%\Hearts2Line` | 默认个人数据目录，包含设置、浏览器会话、检查摘要、进度和限流记录。请保留 |
+| `%LOCALAPPDATA%\Hearts2Line-Cache` | 单文件运行缓存。退出后可清理，下次启动自动重建 |
 
-## 日常使用
+若设置了 `HEARTS2LINE_HOME`，个人数据将使用指定目录。桌面版与浏览器版默认共用本地端口 8767。若提示端口占用，先退出旧版服务。单独关闭浏览器标签页不会停止服务。
 
-1. 日常双击 [Hearts2Line.cmd](./Hearts2Line.cmd)。浏览器会打开「云端阅读」，从 GitHub 加载归档到内存，显示当前提交。冷启动断网时，页面显示原因和「重试加载」。
-2. 打开、重载、搜索、筛选和翻页均不会触发 Weverse 检查。在「本次检查」勾选列表（默认全选），点击「检查新动态」。四路按艺人发言时间检查尚未覆盖的区间，默认最早查到 **2026 年 12 月 1 日 00:00（UTC+8，含当天）**。每次点击都去 Weverse 核对最新动态。若把最早日期提前，程序还会补查旧区间，滚过已覆盖的部分时跳过详情。日期交界处可能会重新核对卡片。日常检查没有翻页、渲染批次和详情次数上限，遇官方限流、登录或验证要求时暂停。
-3. 在线检查需要登录时，双击 `账号登录.cmd`，在项目专用 Chrome 窗口中登录。看到成员动态后，回到命令窗口按 **Enter** 保存会话并关闭。检查遇登录过期会暂停并保留各路结果。
-4. 上传失败时，保留服务并点「重试上传」。它会先核对远端，再决定是否提交，期间可以继续阅读。任务结束且没有待上传状态时即可点「退出服务」。有待上传内容时，选择「继续阅读」可保留它，选择放弃并退出会释放它。单独关标签页会让服务继续运行。
+## 从源码运行与构建
 
-如需提前最早查询日期，先在页面退出当前服务，再在 PowerShell 设置 `$env:HEARTS2LINE_CHECK_SINCE = '2026-11-30'`，然后从同一窗口运行 `.\Hearts2Line.cmd`。覆盖进度按四路保存到本机，归档有变更时随 GitHub 写回确认。写回凭据由服务在启动时读取。
+根目录 `Hearts2Line.cmd` 优先启动 `dist/Hearts2Line.exe`，其次是文件夹版，只有源码时使用浏览器版。备用入口为 `scripts/reader.cmd` 和 `scripts/账号登录.cmd`。程序和网页资源位于 [src](./src/)，测试位于 [tests](./tests/)，Windows 打包工具位于 [packaging](./packaging/)。
 
-## 时间线里能看到什么
+构建需要 .NET Framework 4.8 的 x64 C# 编译器、Python 3.12 x64、Pillow 以及与 Python 目录同级的 Node.js 24.24.0 和 Playwright 1.62.1。下列 PowerShell 示例使用本项目的 Codex 运行时目录布局。首次构建会下载并校验 WebView2 SDK 和 Node.js 许可证。构建前请退出桌面版。
 
-时间线按**艺人发言时间**显示已保存的帖子、评论和回复，默认从 **2026 年 12 月 1 日 00:00（UTC+8，含当天）** 起展示，支持按成员、内容类型、日期和原文关键词筛选。
+```powershell
+$runtime = (Get-AppxPackage '*CodexPrimaryRuntime*' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation
+$env:HEARTS2LINE_PYTHON = Join-Path $runtime 'dependencies\python\python.exe'
+$env:HEARTS2LINE_PLAYWRIGHT = Join-Path $runtime 'dependencies\node\node_modules\playwright'
+$env:HEARTS2LINE_BROWSER_SMOKE = '1'
+& $env:HEARTS2LINE_PYTHON -B -m unittest discover -q
+& "$runtime\dependencies\node\bin\node.exe" --test "tests/*.mjs"
+& $env:HEARTS2LINE_PYTHON -B packaging/build.py
+& $env:HEARTS2LINE_PYTHON -B packaging/verify.py
+```
 
-成员评论列表优先保存主页卡片上的艺人发言、可见上文和时间。有回复专属链接时可直接阅读卡片；只有讨论串链接或点击后才知道地址时，程序会尝试定位详情。详情无法确认时仍保留卡片，缺少可靠链接时不生成链接。同一讨论串里的多张回复卡片分别保存。
+构建输出位于 `dist/`。离线验收使用临时资料模拟登录、检查和写回，覆盖高 DPI、首次展开、缓存复用、损坏修复和退出。请勿将个人配置、令牌或本机登录资料加入发布文件。
 
-例如，Stella 在 12 月 1 日回复了粉丝 11 月 30 日发出的评论，这条动态按 Stella 的回复时间显示。已保存的原评论直接显示在回复正文上方。旧记录可能缺少上文，可以通过页面上已确认的 Weverse 官方链接查看。
-
-动态保留原文、换行和表情。可确认官方链接和发布日期的成员密码帖会保留链接并标记为「密码帖」。程序不会查找或输入密码，会继续检查后续动态。照片和视频通过文字链接跳转到 Weverse 查看。当前没有翻译、推送或定时抓取功能。
-
-## 数据与备份
-
-日常入口从 `FForzlee/Hearts2Line` 的 `main:archive/` 校验并加载到内存，按事件身份去重。历史动态保存在 GitHub；退出服务后释放内存。云端检查摘要另存为 `cloud.last-check.json`。
-
-[底层归档工具](./src/hearts2line_archive.py)可把指定 SQLite 数据库的正文、上下文及官方链接导出为按月拆分的 JSONL 文件，校验后恢复到另一份数据库。 [日常使用说明](./docs/Hearts2Line-阶段5-本地整体验收与使用说明.md)
-
-## 当前覆盖范围
-
-默认入口的真实 GitHub 阅读及退出已验收。云端手动检查、自动写回、重开恢复和重复检查只做了模拟验收。**独立历史回填目前暂停**，时间线展示已实际保存的记录，较久未检查时可能有动态未收录。 [云端迁移阶段 5 验收](./docs/Hearts2Line-云端迁移阶段5-默认入口与整体验收.md)
-
-## 项目目录
-
-运行程序和网页资源位于 [src](./src/)，离线回归和浏览器用例位于 [tests](./tests/)。当前任务与使用说明位于 [docs](./docs/)，以前各阶段的验收记录位于 [历史资料](./历史资料/)。从项目根目录运行 Python 测试可用 `python -B -m unittest discover`；使用项目配置的 Node、Playwright 和 Python 执行浏览器用例的命令见日常使用说明。
+本项目为非官方工具，请遵守平台使用规则并尊重内容权利。

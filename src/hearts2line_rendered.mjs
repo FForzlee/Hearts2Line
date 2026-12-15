@@ -110,7 +110,7 @@ async function visibleSoon(locator, timeout = 5500) {
 }
 
 const budgetExhausted = Symbol('detail budget exhausted');
-async function clickCard(page, card, kind, budget = null) {
+async function clickCard(page, card, kind, reuse) {
     let commentButton;
     if (kind === 'post') {
         commentButton = card.locator(cls('post-module-_-footer')).getByRole('button', {
@@ -118,25 +118,41 @@ async function clickCard(page, card, kind, budget = null) {
         });
         if (await commentButton.count() !== 1) return null;
     }
-    if (budget && !budget.take('details')) return budgetExhausted;
+    if (reuse?.budget && !reuse.budget.take('details')) return budgetExhausted;
+    if (reuse?.metrics) reuse.metrics.details++;
     const before = page.url();
-    const opened = page.waitForEvent("popup", { timeout: 5500 }).then(async (tab) => {
-        try {
-            await tab.waitForURL((url) => url.origin === origin, { timeout: 4500 });
-            return tab;
-        } catch {
-            await tab.close();
-            throw new Error("No official popup");
+    // A nested link and its card can start competing navigations. An aborted
+    // first request must not hide the next successful main-frame commit.
+    let finish;
+    const transition = new Promise(resolve => { finish = resolve; });
+    const moved = frame => {
+        if (frame === page.mainFrame() && frame.url() !== before) finish(page);
+    };
+    const timer = setTimeout(() => finish(null), 5500);
+    page.on("popup", finish);
+    page.on("framenavigated", moved);
+    let target;
+    try {
+        if (kind === "post") {
+            await commentButton.click({ timeout: 4500 }).catch(() => {});
+        } else {
+            await card.click({ timeout: 4500, position: { x: 10, y: 10 } }).catch(() => {});
         }
-    });
-    const moved = page.waitForURL((url) => url.href !== before, { timeout: 5500 }).then(() => page);
-    const transition = Promise.any([opened, moved]).catch(() => null);
-    if (kind === "post") {
-        await commentButton.click({ timeout: 4500 }).catch(() => {});
-    } else {
-        await card.click({ timeout: 4500, position: { x: 10, y: 10 } }).catch(() => {});
+        target = await transition;
+    } finally {
+        clearTimeout(timer);
+        page.off("popup", finish);
+        page.off("framenavigated", moved);
     }
-    return transition;
+    if (!target) return null;
+    try {
+        if (target === page) await page.waitForLoadState("domcontentloaded", {timeout: 5500});
+        else await target.waitForURL(url => url.origin === origin, {timeout: 4500});
+        return target;
+    } catch (error) {
+        if (target !== page) await target.close();
+        throw error;
+    }
 }
 function postContent(selector) {
     const viewers = document.querySelectorAll(selector);
@@ -393,7 +409,7 @@ export async function readActivityCard(page, card, kind, memberId, detectGate, i
         }
     }
     if (marked && !lockedRecord) return { skipped: "restricted" };
-    const detailPage = await clickCard(page, card, kind, reuse?.budget).catch(() => null);
+    const detailPage = await clickCard(page, card, kind, reuse).catch(() => null);
     if (detailPage === budgetExhausted) return {issue:'detail_budget_exhausted', stop:true};
     try {
         const current = detailPage || page;

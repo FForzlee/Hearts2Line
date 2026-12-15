@@ -8,7 +8,7 @@ import { runHistory } from "../src/hearts2line_history.mjs";
 
 const origin = "https://weverse.io/hearts2hearts/artist/1-2/comment/";
 function candidate(id, day, fields = {}) {
-    return { record: { url: origin + id, author_id: "0691cff43923e824d411f2d5f22d692e",
+    return { record: { url: origin + id, author_id: "323e5fb7513e03f04089ed74409c5ba3",
         independent_comment_id: id, body: "fictional " + id, day, offset_minutes: 480, ...fields } };
 }
 
@@ -35,7 +35,7 @@ async function usingDatabase(task) {
     }
     try {
         await task(reader, () => run("src/hearts2line_backfill.py", ["inventory"]),
-                   () => run("src/hearts2line_backfill.py", ["state"], { member: "stella", kind: "comment" }));
+                   () => run("src/hearts2line_backfill.py", ["state"], { member: "ian", kind: "comment" }));
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
@@ -166,18 +166,18 @@ test("a password dialog on an unchanged list URL is skipped and the next ordinar
 });
 
 
-test("Ian and the default Stella history have independent SQLite checkpoints", async () => {
+test("default and explicit Ian history share one SQLite checkpoint", async () => {
     await usingDatabase(async (reader, inventory) => {
-        const stella = reader([[recent]]);
-        const old = await runHistory(stella, { cards:1, batch:1 });
+        const implicit = reader([[recent]]);
+        const old = await runHistory(implicit, { cards:1, batch:1 });
         const record = candidate("1-55", "2026-12-01", { author_id: "323e5fb7513e03f04089ed74409c5ba3" });
-        const ian = reader([[record]], false, "ian");
-        assert.equal(ian.state().cursor, null);
-        assert.equal((await runHistory(ian, { cards:1, batch:1 })).inserted, 1);
-        const replay = await runHistory(ian, { cards:1, batch:1 });
+        const ian = reader([[recent, record]], false, "ian");
+        assert.deepEqual(ian.state().cursor, old.cursor);
+        assert.equal((await runHistory(ian, { cards:2, batch:2 })).inserted, 1);
+        const replay = await runHistory(ian, { cards:2, batch:2 });
         assert.equal(replay.inserted, 0);
-        assert.equal(replay.duplicate, 1);
-        assert.deepEqual(stella.state().cursor, old.cursor);
-        assert.deepEqual(inventory().map(row => [row.member, row.id]), [["ian", "1-55"], ["stella", "1-20"]]);
+        assert.equal(replay.duplicate, 2);
+        assert.deepEqual(implicit.state().cursor, ian.state().cursor);
+        assert.deepEqual(inventory().map(row => [row.member, row.id]), [["ian", "1-20"], ["ian", "1-55"]]);
     });
 });

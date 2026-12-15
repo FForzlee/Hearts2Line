@@ -20,7 +20,7 @@ from hearts2line_web import HOSTS, ReadingServer
 from hearts2line_web_sync import LISTS, decode_report, run_online_sync
 from tests.test_hearts2line_web import make_fixture
 
-QUERY = urlencode({"member": "ian", "kind": "post", "start": "2026-12-01",
+QUERY = urlencode({"kind": "post", "start": "2026-12-01",
                    "end": "2026-12-31", "size": 3})
 SELECTION = "/?" + QUERY
 SYNC_ROUTE = "/sync?" + QUERY + "&q="
@@ -144,14 +144,14 @@ class WebSyncTests(unittest.TestCase):
             self.assertIn('data-total="3"', page)
             self.assertIn('data-sync-state="complete"', page)
             self.assertIn('data-check-outcome="complete">全部完成', page)
-            self.assertIn("已完成 4 / 4 个列表", page)
+            self.assertIn("已完成 2 / 2 个列表", page)
             self.assertIn("共新增 1 条，编辑 1 条。", page)
             self.assertIn('name="q" value=""', page)
-            self.assertIn('<input type="radio" name="member" value="ian" checked>', page)
-            self.assertIn('data-sync-list="stella-comment"', page)
+            self.assertNotIn('name="member"', page)
+            self.assertIn('data-sync-list="ian-comment"', page)
             self.assertIn("<dt>编辑</dt><dd>1</dd>", page)
             self.assertIn("<dt>跳过</dt><dd>2</dd>", page)
-            self.assertIn("<dt>重复</dt><dd>1</dd>", page)
+            self.assertIn("<dt>重复</dt><dd>0</dd>", page)
 
     def test_graceful_pause_and_worker_failure_leave_existing_progress_readable(self):
         with closing(Store(self.path, HOSTS)) as store:
@@ -198,7 +198,7 @@ class WebSyncTests(unittest.TestCase):
                                       ("paused", "community_members_only", "login-paused"),
                                       ("paused", "login_required", "login-paused")):
             problem = rows_for(issue)
-            rows = (success[0], *problem[:3])
+            rows = (success[0], *problem[:1])
             with fixture_server(self.path, lambda _: (state, rows)) as server:
                 query = urlencode({"q": "中文", "size": 3, "page": 2})
                 response = call(server, "POST", "/sync?" + query,
@@ -210,9 +210,9 @@ class WebSyncTests(unittest.TestCase):
                 wait_state(server, state)
                 page = call(server, "GET", response[1]["Location"])[2]
                 self.assertIn(f'data-check-outcome="{expected}"', page)
-                self.assertIn("已完成 1 / 4 个列表", page)
+                self.assertIn("已完成 1 / 2 个列表", page)
                 self.assertIn("共新增 1 条，编辑 0 条。", page)
-                self.assertEqual(page.count('data-sync-list='), 4)
+                self.assertEqual(page.count('data-sync-list='), 2)
 
     def test_login_result_provides_only_allowlisted_evidence(self):
         payload = [{"member": member, "kind": kind, "inserted": 0, "updated": 0,

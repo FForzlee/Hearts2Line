@@ -1,4 +1,30 @@
 (() => {
+    const themeButton = document.querySelector(".theme-switch");
+    if (themeButton) {
+        const key = "hearts2line.theme";
+        const themes = ["system", "light", "dark"];
+        const labels = ["跟随系统", "浅色", "深色"];
+        let index = 0;
+        try {
+            index = Math.max(0, themes.indexOf(localStorage.getItem(key)));
+        } catch { /* Storage may be disabled. */ }
+        function renderTheme() {
+            document.documentElement.dataset.theme = themes[index];
+            themeButton.textContent = labels[index];
+            themeButton.title = "切换至" + labels[(index + 1) % themes.length];
+            themeButton.setAttribute("aria-label", "当前主题为" + labels[index] + "，" + themeButton.title);
+        }
+        themeButton.addEventListener("click", () => {
+            index = (index + 1) % themes.length;
+            renderTheme();
+            try {
+                localStorage.setItem(key, themes[index]);
+            } catch { /* The selected theme still applies to this page. */ }
+        });
+        renderTheme();
+        themeButton.hidden = false;
+    }
+
     const quoteObserver = new ResizeObserver(records => {
         for (const { target: body } of records) {
             const quote = body.closest(".context-quote");
@@ -32,91 +58,38 @@
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     const moving = new Map();
 
-    function switchCards(groups, affected, hide) {
-        for (const { thread, cards } of groups) {
-            for (const card of cards) {
-                if (affected.has(card)) card.hidden = hide;
-            }
-            thread.hidden = cards.every(card => card.hidden);
-        }
-    }
-
-    function cardHeights(groups, affected) {
-        const heights = new Map();
-        for (const { thread, cards } of groups) {
-            const changed = cards.filter(card => affected.has(card));
-            if (!changed.length) continue;
-            for (const card of changed) heights.set(card, card.getBoundingClientRect().height);
-            if (cards.every(card => affected.has(card) || card.hidden)) {
-                const root = thread.querySelector(".thread-root");
-                if (root) heights.set(changed[0], heights.get(changed[0]) + root.getBoundingClientRect().height);
-            }
-        }
-        return heights;
-    }
-
-    function expandedHeights(day, groups, affected) {
-        const mirror = document.createElement("div");
-        mirror.className = "fold-measure";
-        mirror.inert = true;
-        const copy = groups.map(({ thread }) => {
-            const clone = thread.cloneNode(true);
-            mirror.append(clone);
-            const entries = [...clone.querySelectorAll(":scope > .card")];
-            for (const node of clone.querySelectorAll("[id]")) node.removeAttribute("id");
-            return { thread: clone, cards: entries };
-        });
-        const clones = new Map(groups.flatMap(({ cards }, group) =>
-            cards.map((card, index) => [card, copy[group].cards[index]])));
-        const changed = new Set([...affected].map(card => clones.get(card)));
-        switchCards(copy, changed, false);
-        day.append(mirror);
-        try {
-            const heights = cardHeights(copy, changed);
-            return new Map([...affected].map(card => [card, heights.get(clones.get(card))]));
-        } finally {
-            mirror.remove();
-        }
-    }
-
-    function fold(day, groups, ownCards, hide) {
+    function fold(day, groups, hide) {
         for (const animation of moving.values()) animation.cancel();
         moving.clear();
 
-        const affected = new Set(ownCards);
         const startScroll = window.scrollY;
-        const height = window.innerHeight;
         const positions = new Map();
+        let anchor;
         for (const card of timelineCards) {
-            if (card.hidden) continue;
+            if (card.hidden || day.contains(card)) continue;
             const rect = card.getBoundingClientRect();
-            positions.set(card, { top: rect.top + startScroll, bottom: rect.bottom + startScroll });
+            if (rect.bottom < -200 || rect.top > window.innerHeight + 200) continue;
+            positions.set(card, rect.top);
+            if (!anchor && rect.top >= 0 && rect.top < window.innerHeight) anchor = card;
         }
-        const anchor = timelineCards.find(card => {
-            const rect = positions.get(card);
-            return !affected.has(card) && rect && rect.top >= startScroll && rect.top < startScroll + height;
-        });
-
-        // Hidden entries have no box. Measure their expanded copies before changing
-        // the live flow, so browser scroll clamping cannot change the reference point.
-        const heights = anchor && (hide ? cardHeights(groups, affected) : expandedHeights(day, groups, affected));
-        switchCards(groups, affected, hide);
-        if (!anchor) return;
-
-        let shift = 0;
-        const shifts = new Map();
-        for (const card of timelineCards) {
-            shifts.set(card, shift);
-            shift += heights.get(card) || 0;
+        const dayTop = day.getBoundingClientRect().top;
+        for (const { thread, cards } of groups) {
+            thread.hidden = hide;
+            for (const card of cards) card.hidden = hide;
         }
-        const direction = hide ? -1 : 1;
-        const anchorShift = shifts.get(anchor);
-        window.scrollTo(0, startScroll + direction * anchorShift);
+
+        // Measure real layout including thread padding, borders and gaps.
+        // The browser may already have clamped scrollY when collapsing near the end.
+        if (anchor) {
+            const offset = anchor.getBoundingClientRect().top - positions.get(anchor);
+            window.scrollTo(0, window.scrollY + offset);
+        } else if (hide && dayTop < 0) {
+            window.scrollTo(0, startScroll + dayTop);
+        }
         if (reduced.matches) return;
-        for (const [card, rect] of positions) {
-            const delta = direction * (anchorShift - shifts.get(card));
-            if (affected.has(card) || !delta || rect.bottom < startScroll - 200
-                || rect.top > startScroll + height + 200) continue;
+        for (const [card, top] of positions) {
+            const delta = top - card.getBoundingClientRect().top;
+            if (Math.abs(delta) < 1 || Math.abs(delta) > window.innerHeight) continue;
             const animation = card.animate([{ transform: "translateY(" + delta + "px)" }, { transform: "none" }],
                 { duration: 200, easing: "ease-out" });
             moving.set(card, animation);
@@ -131,19 +104,17 @@
             cards: [...thread.querySelectorAll(":scope > .entry")],
         }));
         const cards = groups.flatMap(group => group.cards);
-        for (const [member, name] of [["ian", "Ian"], ["stella", "Stella"]]) {
-            const ownCards = cards.filter(card => card.dataset.member === member);
-            if (!ownCards.length) continue;
+        if (cards.length) {
             const button = document.createElement("button");
             button.type = "button";
             button.className = "quiet";
-            button.textContent = `收起 ${name}`;
+            button.textContent = `收起当天`;
             button.setAttribute("aria-expanded", "true");
-            button.setAttribute("aria-controls", ownCards.map(card => card.id).join(" "));
+            button.setAttribute("aria-controls", cards.map(card => card.id).join(" "));
             button.addEventListener("click", () => {
                 const expanded = button.getAttribute("aria-expanded") === "true";
-                fold(day, groups, ownCards, expanded);
-                button.textContent = `${expanded ? "展开" : "收起"} ${name}`;
+                fold(day, groups, expanded);
+                button.textContent = `${expanded ? "展开" : "收起"}当天`;
                 button.setAttribute("aria-expanded", String(!expanded));
             });
             controls.append(button);

@@ -277,7 +277,7 @@ class CloudSyncTests(TestCase):
     def post(self, generation=None, *, token=None, origin=None):
         if generation is None:
             generation = self.cloud.state.check.generation
-        form = dict(token=self.cloud.token if token is None else token, generation=generation, list=["ian:post","ian:comment","stella:post","stella:comment"])
+        form = dict(token=self.cloud.token if token is None else token, generation=generation, list=["ian:post","ian:comment"])
         return request(self.port, "/sync", form=form, origin=origin or "http://" + self.cloud.host)[0]
 
     def retry(self, generation=None):
@@ -306,12 +306,30 @@ class CloudSyncTests(TestCase):
             sleep(.01)
         self.fail("Check or upload did not finish")
 
+    def test_ian_update_round_trips_retired_member_without_listing_it(self):
+        with closing(self.source.load(FIRST).store) as legacy:
+            legacy.db.execute("PRAGMA query_only = OFF")
+            with patch.dict(MEMBERS, stella=("Stella", "legacy")):
+                save(legacy, record("stella", "post"), cloud=True)
+            entries, files = memory_shards(legacy)
+            files[MANIFEST] = encode({**FORMAT, "shards": [entries[n] for n in sorted(entries)]})
+            self.remote.versions[FIRST] = files
+        self.assertEqual(self.start_post_check()["upload_status"], "saved")
+        page = request(self.port, "/?member=stella")[2]
+        self.assertIn("虚构 ian 新帖子", page)
+        self.assertNotIn("虚构 stella 新帖子", page)
+        self.assertNotIn('name="member"', page)
+        self.assertEqual(page.count('name="list"'), 2)
+        with closing(self.source.load(self.remote.version).store) as restored:
+            self.assertEqual(restored.db.execute(
+                "SELECT body_text FROM events WHERE member_key='stella'").fetchone()[0], "虚构 stella 新帖子")
+
     def test_password_post_link_survives_archive_and_replay(self):
         self.refresh()
         locked = record("ian", "post")
         del locked["body"]
         locked["password_post"] = True
-        self.report = round_report((locked, record("stella", "post")))
+        self.report = round_report((locked, record("ian", "comment")))
         self.post()
         self.assertEqual(self.done()["upload_status"], "saved")
         page = request(self.port)[2]
@@ -325,6 +343,25 @@ class CloudSyncTests(TestCase):
         self.post()
         self.assertEqual(self.done()["upload_status"], "unchanged")
 
+    def test_only_reuse_skips_serialization_but_still_checks_identity(self):
+        self.refresh()
+        hit = dict(record("ian", "comment"), archive_reuse=True)
+        self.report = round_report([hit])
+        self.report["batches"] = [
+            dict(member="ian", kind=kind, count=int(kind == "comment"), reason="confirmed_end", head=None)
+            for kind in ("post", "comment")]
+        with patch("hearts2line_cloud.memory_shards") as serialize, patch("hearts2line_cloud.prepare_change") as prepare:
+            self.post()
+            self.assertEqual(self.done()["upload_status"], "unchanged")
+            self.assertEqual(read_summary(self.summary).rows[1][2], 1)
+            hit["independent_reply_id"] = "0-99999"
+            self.post()
+            self.done()
+            self.assertEqual(read_summary(self.summary).state, "failed")
+            serialize.assert_not_called()
+            prepare.assert_not_called()
+        self.assertEqual(self.remote.attempts, [])
+
     def test_list_diagnostics_render_and_survive_reopen(self):
         self.refresh()
         self.report = round_report()
@@ -333,14 +370,18 @@ class CloudSyncTests(TestCase):
             row["skipped"] = i
             self.report["batches"].append(dict(member=row["member"], kind=row["kind"], count=0,
                 reason="incomplete", head=None, stop="tail_unverified", skips={"unidentified_reply": i} if i else {}))
+        self.report["startupMs"] = 1300
+        self.report["batches"][0]["metrics"] = dict(lists=2, details=1, reused=0, firstLoadMs=200, detailMs=450, elapsedMs=900)
         self.post()
         self.done()
         page = request(self.port)[2]
-        for i in range(1, 4):
+        self.assertIn("浏览器启动 1.30 秒。列表加载 2 次，详情点击 1 次", page)
+        for i in range(1, 2):
             self.assertIn(f"无法识别回复 {i}。停止原因：列表未增长，末尾未经确认", page)
         with CloudServer(0, self.source, collector=self.collect, summary_path=self.summary) as fresh:
-            self.assertEqual(len(fresh.state.check.latest.diagnostics), 4)
+            self.assertEqual(len(fresh.state.check.latest.diagnostics), 2)
             self.assertIn("跳过明细：无。", fresh.state.check.latest.diagnostics[0])
+            self.assertIn("首屏 0.20 秒，详情卡片 0.45 秒", fresh.state.check.latest.diagnostics[0])
 
     def test_incremental_partial_upload_retry_and_reopen(self):
         self.refresh()
@@ -402,8 +443,7 @@ class CloudSyncTests(TestCase):
         self.assertEqual((self.rounds, len(self.remote.attempts)), (0, 0))
 
     def test_double_check_saves_multiple_lists_in_one_commit_and_restores(self):
-        self.report = round_report((record("ian", "post"), record("ian", "comment", parent=PARENT_BODY),
-                                    record("stella", "post")))
+        self.report = round_report((record("ian", "post"), record("ian", "comment", parent=PARENT_BODY)))
         self.refresh()
         entered, resume = Event(), Event()
         self.remote.hold = entered, resume
@@ -416,7 +456,7 @@ class CloudSyncTests(TestCase):
         self.assertIn("检查结束", page)
         self.assertIn("待上传", page)
         self.assertNotIn("已保存到 GitHub", page)
-        self.assertIn("虚构 stella 新帖子", page)
+        self.assertIn("虚构 ian 新帖子", page)
         resume.set()
         self.assertEqual(self.done()["upload_status"], "saved")
         self.assertIn("已保存到 GitHub", request(self.port)[2])
@@ -425,7 +465,7 @@ class CloudSyncTests(TestCase):
         self.assertEqual(paths, {"archive/manifest.json", "archive/metadata.jsonl", "archive/2026-12.jsonl"})
         with closing(self.source.load(self.remote.version).store) as restored:
             rows = restored.db.execute("SELECT kind, platform_event_id, id FROM events").fetchall()
-            self.assertEqual({r["platform_event_id"] for r in rows}, {None, "0-80002", "0-80003", "0-80004"})
+            self.assertEqual({r["platform_event_id"] for r in rows}, {None, "0-80002", "0-80003"})
             for row in rows:
                 if row["kind"] == "reply":
                     self.assertEqual(restored.context_for(row["id"])["parent"]["body_text"], PARENT_BODY)
@@ -467,7 +507,7 @@ class CloudSyncTests(TestCase):
         self.assertEqual(summary.rows[0][0], 1)
         self.assertIn("登录已过期", summary.rows[1][-1])
         self.assertTrue(all(row[-1] == "本轮未检查" for row in summary.rows[2:]))
-        self.assertIn("已完成 1 / 4 个列表", request(self.port)[2])
+        self.assertIn("已完成 1 / 2 个列表", request(self.port)[2])
         self.assertEqual((self.rounds, len(self.remote.commits)), (1, 1))
 
     def test_upload_failure_and_refresh_keep_pending_content(self):
@@ -547,7 +587,7 @@ class CloudSyncTests(TestCase):
         self.refresh()
         entered, resume = Event(), Event()
         def wait_at_card():
-            self.cloud.state._progress(dict(member="stella", kind="comment", stage="card", count=17))
+            self.cloud.state._progress(dict(member="ian", kind="comment", stage="card", count=17))
             entered.set()
             resume.wait(5)
         self.before_return = wait_at_card
@@ -558,7 +598,7 @@ class CloudSyncTests(TestCase):
             for _ in range(2):
                 status = json.loads(request(self.port, "/check-progress")[2])
                 self.assertTrue(status["running"])
-                self.assertIn("第 4/4 路 · Stella 评论及回复 · 已扫描 17 张卡片", status["text"])
+                self.assertIn("第 2/2 路 · Ian 评论及回复 · 已扫描 17 张卡片", status["text"])
             self.assertEqual(self.rounds, 1)
         finally:
             resume.set()
@@ -571,17 +611,18 @@ class CloudSyncTests(TestCase):
         origin = "http://" + self.cloud.host
         self.assertEqual(request(self.port, "/sync", form=form, origin=origin)[0], 400)
         self.assertEqual(self.rounds, 0)
-        self.cloud.state.pending_marks = {"ian:post": [[1, 2]]}
+        self.assertEqual(request(self.port, "/sync", form=dict(form, list=["ian:post", "stella:comment"]), origin=origin)[0], 400)
+        self.cloud.state.pending_marks = {"ian:post": [[1, 2]], "stella:post": [[3, 4]]}
         self.cloud.state._confirm_marks(self.cloud.state.snapshot.manifest_sha256)
         self.report = round_report()
         for row in self.report["rows"][:-1]:
             row["result"] = "not_selected"
-        self.report["batches"] = [dict(member="stella", kind="comment", count=0, head="reply:2-22", reason="checkpoint", stop="checkpoint", coverage=[[1796083200000, 1796083201000]])]
-        self.assertEqual(request(self.port, "/sync", form=dict(form, list="stella:comment"), origin=origin)[0], 303)
+        self.report["batches"] = [dict(member="ian", kind="comment", count=0, head="reply:2-22", reason="checkpoint", stop="checkpoint", coverage=[[1796083200000, 1796083201000]])]
+        self.assertEqual(request(self.port, "/sync", form=dict(form, list="ian:comment"), origin=origin)[0], 303)
         self.done()
-        self.assertEqual(self.last_selection, (("stella","comment"),))
+        self.assertEqual(self.last_selection, (("ian","comment"),))
         self.assertEqual(self.cloud.state._marks(self.cloud.state.snapshot),
-                         {"ian:post": [[1, 2]], "stella:comment": [[1796083200000, 1796083201000]]})
+                         {"ian:post": [[1, 2]], "ian:comment": [[1796083200000, 1796083201000]]})
         page = request(self.port)[2]
         self.assertIn("已完成 1 / 1", page)
         self.assertIn("本次未选择", page)
@@ -665,7 +706,7 @@ class CloudSyncTests(TestCase):
         page = request(self.port)[2]
         self.assertIn("连续 120 秒未取得采集进展", page)
         self.assertIn("Ian 评论及回复 · 已扫描 4 张卡片 · 正在返回列表并恢复阅读位置 · 已恢复 2 批", page)
-        self.assertIn("已完成 0 / 4 个列表", page)
+        self.assertIn("已完成 0 / 2 个列表", page)
         self.assertIn('type="submit">检查新动态', page)
         self.assertFalse(json.loads(request(self.port, "/check-progress")[2])["running"])
         self.cloud.state.collector = self.collect
@@ -755,7 +796,8 @@ class CloudSyncTests(TestCase):
         self.start_post_check()
         with closing(self.source.load(FIRST).store) as remote_store:
             remote_store.db.execute("PRAGMA query_only = OFF")
-            save(remote_store, record("stella", "post"), cloud=True)
+            with patch.dict(MEMBERS, stella=("Stella", "legacy")):
+                save(remote_store, record("stella", "post"), cloud=True)
             entries, files = memory_shards(remote_store)
             files[MANIFEST] = encode({**FORMAT, "shards": [entries[n] for n in sorted(entries)]})
         self.remote.versions[RACE] = files.copy()
@@ -811,7 +853,7 @@ class CloudSyncTests(TestCase):
         status, headers, body = request(self.port, "/quit?member=ian", form={"token": token}, origin=origin)
         self.assertEqual(status, 200)
         self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertIn('href="/?member=ian">继续阅读', body)
+        self.assertIn('href="/">继续阅读', body)
         self.assertIn("放弃未上传内容并退出", body)
         stale = self.cloud.state.upload_generation
         _, _, read_page = request(self.port, "/?member=ian")

@@ -3,8 +3,60 @@ import { test } from "node:test";
 import { createRequire } from "node:module";
 import { publicationWindow, scanCoverage } from "../src/hearts2line_coverage.mjs";
 import { historyPage } from "../src/hearts2line_history.mjs";
+import { collectCoverageRound } from "../src/hearts2line_sync.mjs";
 
 const at = day => Date.parse("2026-12-" + day + "T00:00:00+08:00");
+
+test("daily check loads each selected list once per round, including repeat and comment-only checks", {
+    skip: !process.env.HEARTS2LINE_BROWSER_SMOKE,
+}, async () => {
+    const { chromium } = createRequire(import.meta.url)(process.env.HEARTS2LINE_PLAYWRIGHT || "playwright");
+    const browser = await chromium.launch({ channel: "chrome", headless: true });
+    try {
+        const page = await browser.newPage({ timezoneId: "Asia/Singapore", serviceWorkers: "block" });
+        const visits = [];
+        let status = 200;
+        await page.route("**/*", route => {
+            const url = new URL(route.request().url());
+            if (url.pathname !== "/hearts2hearts/profile/323e5fb7513e03f04089ed74409c5ba3") return route.abort();
+            const comment = url.searchParams.has("tab");
+            visits.push(comment ? "comment" : "post");
+            const type = comment ? "profile-comment-item-_-wrap" : "profile-content-post-list-_-item";
+            const date = comment ? "profile-comment-item-content-_-date" : "avatar-decorator-_-subtitle";
+            return route.fulfill({ status, contentType: "text/html", body:
+                '<main class="profile-member-id-_-tabpanel"><div class="' + type + '">' +
+                '<span class="' + date + '">2026. 12. 05. 12:00</span></div>' +
+                '<p>No more ' + (comment ? "comments" : "posts") + '</p></main>' });
+        });
+        const check = selected => collectCoverageRound(page, {
+            cutoff: at("01"), until: at("07"), archive: {}, selected, reportProgress() {},
+            ranges: { "ian:post": [[at("04"), at("06")]], "ian:comment": [[at("04"), at("06")]] },
+        });
+        for (const selected of [undefined, undefined, ["ian:comment"]]) {
+            visits.length = 0;
+            const start = performance.now();
+            const report = await check(selected);
+            console.log("Fixture lists", visits, "ms", Math.round(performance.now() - start));
+            assert.deepEqual(visits, selected ? ["comment"] : ["post", "comment"]);
+            assert.deepEqual(report.records, []);
+            assert.equal(report.batches.length, visits.length);
+            for (const batch of report.batches) {
+                assert.equal(batch.metrics.lists, 1);
+                assert.equal(batch.metrics.details, 0);
+                assert.ok(batch.metrics.firstLoadMs <= batch.metrics.elapsedMs);
+                assert.deepEqual(batch.skips, { covered_interval: 1 });
+                assert.equal(batch.reason, "confirmed_end");
+            }
+        }
+        status = 429;
+        visits.length = 0;
+        const blocked = await check();
+        assert.deepEqual(visits, ["post"]);
+        assert.deepEqual(blocked.rows.map(r => r.result), ["rate_limited", "not_checked"]);
+    } finally {
+        await browser.close();
+    }
+});
 const post = (id, timestamp, options = {}) => ({
     record: { instant: new Date(timestamp).toISOString(), body: id }, identity: id, batchEnd: true, ...options,
 });

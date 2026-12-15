@@ -12,13 +12,13 @@ from hearts2line_sync import HOST, MEMBERS, account_scope, confirmed_or_pending
 LIST = "phase2c-history-comments"
 
 
-def history_state(store, member="stella"):
+def history_state(store, member="ian"):
     row = store.checkpoint(account_scope(member), list_key=LIST)
     return {"cursor": json.loads(row["cursor"]) if row and row["cursor"] else None}
 
 
 def save_history(store, request):
-    member = request.get("member", "stella")
+    member = request.get("member", "ian")
     scope = account_scope(member)
     name, platform_id = MEMBERS[member]
     cursor = request["cursor"]
@@ -53,7 +53,7 @@ def main():
     command = parser.parse_args()
     request = json.load(sys.stdin)
     with closing(Store(command.database, {"weverse": HOST})) as store:
-        result = history_state(store, request.get("member", "stella")) if command.action == "state" else save_history(store, request)
+        result = history_state(store, request.get("member", "ian")) if command.action == "state" else save_history(store, request)
     print(json.dumps(result))
 
 

@@ -27,7 +27,7 @@ DEFAULT_PORT = 8765
 SOURCE = "weverse"
 COMMUNITY = "hearts2hearts"
 HOSTS = {SOURCE: "weverse.io"}
-MEMBERS = {"ian": "Ian", "stella": "Stella"}
+MEMBERS = {"ian": "Ian"}
 KINDS = {"post": "帖子", "comment": "评论", "reply": "回复"}
 PAGE_SIZES = (3, 10, 20)
 FORM_LIMIT = 512
@@ -45,7 +45,7 @@ CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'
 
 def filters_from(query, *, start_default=WINDOW_START.date()):
     raw = parse_qs(query, keep_blank_values=True, max_num_fields=24)
-    form = {key: raw.get(key, [""])[-1] for key in ("member", "kind", "start", "end", "size", "page", "q")}
+    form = {key: raw.get(key, [""])[-1] for key in ("kind", "start", "end", "size", "page", "q")}
     if form["kind"] and form["kind"] not in KINDS:
         raise ValueError("请选择有效的动态类型。")
     start = date.fromisoformat(form["start"]) if form["start"] else start_default
@@ -58,7 +58,7 @@ def filters_from(query, *, start_default=WINDOW_START.date()):
         raise ValueError("分页参数无效。")
     form["size"] = str(size)
     selection = dict(source=SOURCE, community=COMMUNITY, subscribed_only=False,
-                     member_key=form["member"] or None, kind=form["kind"] or None, query=form["q"],
+                     member_key="ian", kind=form["kind"] or None, query=form["q"],
                      since=datetime.combine(start, time.min, SINGAPORE),
                      until=datetime.combine(end + timedelta(days=1), time.min, SINGAPORE) if end else None)
     return form, selection, page, size
@@ -82,7 +82,6 @@ def radio_group(name, label, choices, selected):
 def filter_form(form):
     def value(name):
         return escape(form[name])
-    members = radio_group("member", "成员", {"": "全部成员", **MEMBERS}, form["member"])
     kinds = radio_group("kind", "类型", {"": "全部类型", **KINDS}, form["kind"])
     sizes = "".join(option(str(size), f"{size} 个讨论", form["size"]) for size in PAGE_SIZES)
     active = sum(bool(form[key]) for key in ("kind", "start", "end")) + (form["size"] != "10")
@@ -92,7 +91,7 @@ def filter_form(form):
         target = escape(reader_url(form, omit=("q", "page")))
         clear = f'<a href="{target}" data-clear-search>清空搜索</a>'
     reset = ""
-    if active or form["member"]:
+    if active:
         target = escape(reader_url({"q": form["q"]}))
         reset = f'<a href="{target}">重置筛选</a>'
     searching = " data-searching" if form["q"] else ""
@@ -100,7 +99,6 @@ def filter_form(form):
     <form id="reader-search" class="filters" role="search" action="/" method="get"{searching}>
       <div class="search-row">
         <label class="search-query"><span class="sr-only">搜索正文</span><input type="search" name="q" value="{value('q')}" placeholder="搜索原文"></label>
-        {members}
         <button class="primary" type="submit">搜索</button>
       </div>
       <div class="filter-tools">
@@ -231,15 +229,29 @@ def layout(inner, token, panel, *, cloud=False, loading=False, snapshot_loading=
     if snapshot_loading:
         reader_mode += ' data-snapshot-loading'
     reload_page = '<meta http-equiv="refresh" content="1">' if loading else ''
+    if loading and not inner:
+        inner = ('<div class="loading-feed" aria-hidden="true">'
+                 '<i></i><i></i><i></i></div>')
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Hearts2Line · 动态手记{title}</title><link rel="stylesheet" href="/reading.css"><link rel="icon" href="/favicon.ico">
 <script defer src="/reading.js"></script>{reload_page}
 </head><body{reader_mode}><a class="skip" href="#reading">跳到时间线</a>
 <main class="workspace"><div class="side-column">
-<header class="top"><div class="identity"><p>Ian &amp; Stella</p>
+<header class="top"><div class="identity"><p>Ian</p>
 <h1 class="sr-only">动态手记</h1><a class="wordmark" href="/">Hearts<span>2</span>Line</a></div>
-<span class="site-graphic" aria-hidden="true"><i></i><i></i><i></i></span>
+<svg class="site-graphic" aria-hidden="true" viewBox="0 0 300 210" fill="none">
+  <g stroke="currentColor" transform="rotate(-24 166 112)">
+    <ellipse cx="166" cy="112" rx="158" ry="46"/>
+    <ellipse cx="166" cy="112" rx="142" ry="67" opacity=".55"/>
+    <circle cx="60" cy="78" r="4" fill="white"/>
+  </g>
+  <path d="M158 150C139 130 95 112 111 78Q128 52 158 81Q186 51 205 77C225 109 181 136 158 150Z"
+        fill="currentColor" fill-opacity=".14" stroke="white" stroke-width="2" transform="rotate(12 158 110)"/>
+  <path fill="#ffedac" d="M222 29Q224 49 242 51Q224 52 222 73Q220 52 202 51Q220 49 222 29Z"/>
+  <path fill="white" d="M88 77Q89 89 100 90Q89 91 88 103Q87 91 76 90Q87 89 88 77Z"/>
+</svg>
+<button type="button" class="theme-switch quiet" hidden>跟随系统</button>
 <form class="exit-form" method="post" action="{escape(quit_action)}"><input type="hidden" name="token" value="{escape(token)}"><button class="quiet" type="submit">退出服务</button></form></header>
 {panel}</div><div id="reading" class="reading-column" tabindex="-1">{inner}</div></main>
 <footer class="foot">{mode} · {since.year} 年 {since.month} 月 {since.day} 日起的已存动态 · 日期采用 UTC+8</footer></body></html>"""
@@ -468,7 +480,7 @@ def render_timeline(store, query, *, cloud=False):
 
 
 def invalid_filters():
-    form = dict(member="", kind="", start="", end="", size="10", page="", q="")
+    form = dict(kind="", start="", end="", size="10", page="", q="")
     return filter_form(form) + '<p class="notice">筛选参数无效。请检查日期范围和分页设置。</p>'
 
 
@@ -476,7 +488,7 @@ def timeline_content(store, filters, *, cloud=False):
     form, selection, requested_page, size = filters
     total, groups, page, rows = store.grouped_timeline(**selection, page=requested_page, size=size)
     if not total:
-        has_history = store.timeline_count(source=SOURCE, community=COMMUNITY, subscribed_only=False)
+        has_history = store.timeline_count(member_key="ian", source=SOURCE, community=COMMUNITY, subscribed_only=False)
         if not has_history:
             message = "数据库中暂无窗口内已确认的动态。"
         elif form["q"]:

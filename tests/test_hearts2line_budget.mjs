@@ -20,7 +20,7 @@ test('shared budget stops the next action across selected lists', async () => {
         assert.equal(actions, 2);
         assert.equal(list, 2);
         assert.equal(result.rows[1].result, field === 'pages' ? 'page_budget_exhausted' : 'detail_budget_exhausted');
-        assert.deepEqual(result.rows.slice(2).map(row=>row.result), ['not_checked','not_checked']);
+        assert.deepEqual(result.rows.map(row => row.member), ['ian', 'ian']);
     }
 });
 

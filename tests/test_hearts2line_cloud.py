@@ -19,7 +19,7 @@ from hearts2line_archive import HOSTS, export_archive
 from hearts2line_cloud import COMMIT_URL, REPOSITORY, CloudServer, GitHubArchive, reopen
 from hearts2line_data import Body, Event as Activity, Page, Publication, SINGAPORE, Store, WINDOW_START
 from hearts2line_web import ReadingServer, same_instance
-from tests.test_hearts2line_archive import ROOT_URL, STELLA, THREAD, VIDEO, make_source
+from tests.test_hearts2line_archive import ROOT_URL, IAN, THREAD, VIDEO, make_source
 
 FIRST, SECOND = "1" * 40, "2" * 40
 
@@ -113,7 +113,7 @@ class CloudTests(TestCase):
         with closing(Store(self.input, HOSTS)) as store:
             events = tuple(Activity("post", key, publication=Publication(instant=when),
                                     body=Body("complete", "虚构的云端帖子")) for key, when in rows)
-            store.import_page(STELLA, Page(events), seen_at=WINDOW_START)
+            store.import_page(IAN, Page(events), seen_at=WINDOW_START)
 
     def export(self, name):
         folder = self.folder / name
@@ -150,6 +150,7 @@ class CloudTests(TestCase):
         initial = request(self.port)[2]
         self.assertIn('http-equiv="refresh"', initial)
         self.assertNotIn('data-snapshot-loading', initial)
+        self.assertIn('class="loading-feed"', initial)
         resume.set()
         self.state()
 
@@ -162,6 +163,7 @@ class CloudTests(TestCase):
         refreshing = request(self.port)[2]
         self.assertNotIn('http-equiv="refresh"', refreshing)
         self.assertIn('data-snapshot-loading', refreshing)
+        self.assertNotIn('class="loading-feed"', refreshing)
         self.assertIn('data-total="7"', refreshing)
         resume.set()
         self.state()
@@ -200,7 +202,7 @@ class CloudTests(TestCase):
             paths = ("/?member=stella", "/?kind=reply", "/?size=3&page=1", "/?size=3&page=2")
             requests = [pool.submit(request, self.port, path) for path in paths]
             member, reply, page, second = [future.result()[2] for future in requests]
-        self.assertIn('data-total="2"', member)
+        self.assertIn('data-total="7"', member)
         self.assertIn('data-total="2"', reply)
         self.assertIn('<h4 class="context-label">被回复的原评论</h4>', reply)
         self.assertNotIn('<summary>被回复的原评论</summary>', reply)

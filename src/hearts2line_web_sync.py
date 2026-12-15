@@ -14,7 +14,7 @@ from threading import Lock, Thread
 from hearts2line_data import SINGAPORE
 
 
-LISTS = (("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment"))
+LISTS = (("ian", "post"), ("ian", "comment"))
 TOKEN_ENV = "HEARTS2LINE_GITHUB_TOKEN"
 CHECK_SINCE = date.fromisoformat(os.environ.get("HEARTS2LINE_CHECK_SINCE", "2026-12-01"))
 CHECK_SINCE_LABEL = f"{CHECK_SINCE.year} 年 {CHECK_SINCE.month} 月 {CHECK_SINCE.day} 日"
@@ -145,9 +145,21 @@ def read_summary(path):
         if ended_at.utcoffset() != timedelta(0):
             return None
         notes = entry.get("diagnostics", [])
-        if not isinstance(notes, list) or len(notes) not in (0, 4) or not all(isinstance(n, str) for n in notes):
+        rows = entry["rows"]
+        # Legacy summaries stored Ian post/comment first, followed by two retired lists.
+        state = entry["state"]
+        if isinstance(rows, list) and len(rows) == 4:
+            rows = validated_rows(rows[:len(LISTS)])
+            if all(row[-1] == RESULTS["not_selected"] for row in rows):
+                return None
+            # A pause on a retired list must not mark a successful Ian check as paused.
+            if state == "paused" and all(not row[4] and row[-1] != RESULTS["not_checked"] for row in rows):
+                state = "complete"
+        if isinstance(notes, list) and len(notes) == 4:
+            notes = notes[:len(LISTS)]
+        if not isinstance(notes, list) or len(notes) not in (0, len(LISTS)) or not all(isinstance(n, str) for n in notes):
             return None
-        return CheckSummary(entry["state"], ended_at.astimezone(SINGAPORE), validated_rows(entry["rows"]), tuple(notes))
+        return CheckSummary(state, ended_at.astimezone(SINGAPORE), validated_rows(rows), tuple(notes))
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None
 

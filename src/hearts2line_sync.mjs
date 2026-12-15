@@ -212,7 +212,6 @@ export async function closeSession(context, page) {
 
 const TARGETS = Object.entries({
     ian: "323e5fb7513e03f04089ed74409c5ba3",
-    stella: "0691cff43923e824d411f2d5f22d692e",
 }).flatMap(([member, id]) => ["post", "comment"].map(kind => ({ member, id, kind })));
 
 function listenForRateLimit(page) {
@@ -251,6 +250,13 @@ async function initialActivityState(page, url, open, kind = "post") {
 export async function ensureSession(page, reader, open = navigate) {
     return initialActivityState(page, sessionUrl, open);
 }
+function validateSelection(selected) {
+    if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
+        selected.some(key => !TARGETS.some(t => key === t.member + ":" + t.kind))) {
+        throw new Error("Invalid check selection");
+    }
+}
+
 export async function runRound(page, reader, database, {
     checkSession = (tab, reader, target) => initialActivityState(tab, activityUrl(target.id, target.kind), navigate, target.kind),
     discover = discoverOne,
@@ -260,6 +266,7 @@ export async function runRound(page, reader, database, {
     selected = TARGETS.map(t => t.member + ":" + t.kind),
     interrupt = () => null,
 } = {}) {
+    validateSelection(selected);
     const rows = [];
     loginEvidence.delete(sessionKey(page));
     const first = TARGETS.find(t => selected.includes(t.member + ":" + t.kind));
@@ -377,6 +384,60 @@ export async function withBackfillBrowser(task) {
     }
 }
 
+export async function collectCoverageRound(page, { cutoff, until, ranges, archive, selected, reportProgress }) {
+    const context = page.context();
+    const batches = [];
+    const records = [];
+    const first = TARGETS.find(({ member, kind }) => !selected || selected.includes(member + ":" + kind));
+    const started = performance.now();
+    let opened = null;
+    if (first) reportProgress(first.member, first.kind, "preflight", 0);
+    const round = await collectRound(page, {
+        selected,
+        probeFirstList: true,
+        async checkSession(tab, reader, target) {
+            const url = activityUrl(target.id, target.kind);
+            const issue = await navigate(tab, url, true);
+            if (!issue) opened = url;
+            return issue;
+        },
+        async discover(page, id, kind, navigate, gate) {
+            const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
+            const initial = kind === first.kind && id === first.id;
+            const start = initial ? started : performance.now();
+            const metrics = { lists: initial ? 1 : 0, details: 0, detailMs: 0, firstLoadMs: 0 };
+            // Only consume the verified page once. Retries and restores must navigate.
+            const openList = (tab, url, profile) => {
+                const current = opened;
+                opened = null;
+                if (current === url && sameOfficialPage(tab.url(), url)) return null;
+                metrics.lists++;
+                return navigate(tab, url, profile);
+            };
+            const progress = (stage, count, step) => reportProgress(member, kind, stage, count, step);
+            const list = historyPage(page, id, { navigate: openList, gate, progress, archive, member, metrics },
+                                     Infinity, kind, true);
+            const batch = await scanCoverage({
+                async open() {
+                    const result = await list.open();
+                    metrics.firstLoadMs = Math.round(performance.now() - start);
+                    return result;
+                },
+                read: list.read,
+            }, { cutoff, until, covered: ranges[member + ":" + kind] || [] });
+            metrics.elapsedMs = Math.round(performance.now() - start);
+            metrics.detailMs = Math.round(metrics.detailMs);
+            metrics.reused = batch.records.filter(record => record.archive_reuse).length;
+            records.push(...batch.records.map(record => ({ ...record, member, kind })));
+            batches.push({ member, kind, metrics, reason: batch.reason, head: null, count: batch.records.length,
+                stop: batch.stop, skips: batch.skipReasons, coverage: batch.coverage });
+            return { issue: batch.issue, skipped: batch.skipped };
+        },
+        interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
+    });
+    return { ...round, records, batches };
+}
+
 async function main() {
     const [mode, ...args] = process.argv.slice(2);
     const { defaultDir, profile } = resolveBrowserSettings();
@@ -386,16 +447,19 @@ async function main() {
     const localBackground = mode === "sync" && args.length === 3
         && args[0] === "--background" && args[1] === "--database" && Boolean(args[2]);
     const background = cloud || localBackground;
+    const selected = cloud && process.env.HEARTS2LINE_SELECTED !== undefined
+        ? JSON.parse(process.env.HEARTS2LINE_SELECTED) : undefined;
+    if (selected !== undefined) validateSelection(selected);
     const database = cloud ? null : localBackground ? resolve(args[2]) : join(data, "timeline.sqlite");
     if (mode === "history-pilot") {
-        const [rawCards, rawPages, rawBatch, member = "stella"] = args;
+        const [rawCards, rawPages, rawBatch, member = "ian"] = args;
         const budget = [rawCards, rawPages, rawBatch];
         const [cardLimit, pageLimit, batchSize] = budget.map(Number);
         const target = TARGETS.find(item => item.member === member && item.kind === "comment");
         if (args.length < 3 || args.length > 4 || !target || budget.some(value => !/^\d+$/.test(value))
                 || cardLimit < 1 || cardLimit > 300 || pageLimit < 1 || pageLimit > 20
                 || batchSize < 1 || batchSize > cardLimit) {
-            throw new Error("用法：history-pilot <卡片上限 1–300> <渲染批次上限 1–20> <保存批大小> [ian|stella]");
+            throw new Error("用法：history-pilot <卡片上限 1–300> <渲染批次上限 1–20> <保存批大小> [ian]");
         }
         if (!process.env.HEARTS2LINE_HOME || data === resolve(defaultDir)
                 || !await stat(data).then(item => item.isDirectory(), () => false)
@@ -434,7 +498,7 @@ async function main() {
             await closeSession(context, page);
         }
     }
-    const specific = args.length === 3 && ["ian", "stella"].includes(args[1]) && ["post", "comment"].includes(args[2]);
+    const specific = args.length === 3 && args[1] === "ian" && ["post", "comment"].includes(args[2]);
     if (mode === "backfill" && (args.length === 1 || specific) && ["both", "first", "resume", "replay"].includes(args[0])) {
         if (!process.env.HEARTS2LINE_HOME || data === resolve(defaultDir)) {
             throw new Error("请为有界回填指定独立的 HEARTS2LINE_HOME。");
@@ -454,13 +518,13 @@ async function main() {
         console.log(JSON.stringify(bridge(["history", "--database", database]), null, 2));
         return 0;
     }
-    if (mode === "review-reply" && args.length === 3) {
+    if (mode === "review-reply" && args.length === 3 && args[0] === "ian") {
         const [member, review_key, url] = args;
         console.log(JSON.stringify(bridge(["save", "--database", database], { member, kind: "reply", review_key, url })));
         return 0;
     }
     if (!["inspect-session", "login", "sync", "verify"].includes(mode) || (args.length && !background)) {
-        console.error("用法：node hearts2line_sync.mjs inspect-session | login | sync | verify | history | history-pilot <cards> <pages> <batch> [ian|stella] | backfill <both|first|resume|replay> [ian|stella post|comment] | review-reply <ian|stella> <本地观察键> <官方父线程URL>");
+        console.error("用法：node hearts2line_sync.mjs inspect-session | login | sync | verify | history | history-pilot <cards> <pages> <batch> [ian] | backfill <both|first|resume|replay> [ian post|comment] | review-reply <ian> <本地观察键> <官方父线程URL>");
         return 1;
     }
     if (inspect && (!stdin.isTTY || !(await stat(profile).catch(() => null))?.isDirectory())) {
@@ -485,9 +549,11 @@ async function main() {
                 if (context) void close().catch(() => {});
             }).catch(() => {});
         }
+        const browserStart = performance.now();
         context = await persistent(profile, background ? "background" : mode);
         if (cancelled) return 1;
         page = await sessionPage(context);
+        const startupMs = Math.round(performance.now() - browserStart);
         if (mode === "login" || inspect) {
             if (!reader) throw new Error("请使用交互式终端。");
             await page.goto(sessionUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -511,33 +577,13 @@ async function main() {
             const {cutoff, until, ranges} = JSON.parse(process.env.HEARTS2LINE_SCAN_WINDOW);
             const archive = process.env.HEARTS2LINE_ARCHIVE_INDEX
                 ? JSON.parse(await readFile(process.env.HEARTS2LINE_ARCHIVE_INDEX, 'utf8')) : {};
-            const batches = [];
-            const records = [];
-            const selected = JSON.parse(process.env.HEARTS2LINE_SELECTED || "null") ?? undefined;
             const reportProgress = (member, kind, stage, count, step = 0) =>
                 console.log(JSON.stringify({ progress: { member, kind, stage, count, step } }));
-            const first = TARGETS.find(({ member, kind }) => !selected || selected.includes(member + ":" + kind));
-            if (first) reportProgress(first.member, first.kind, "preflight", 0);
-            const round = await collectRound(page, {
-                selected,
-                probeFirstList: true,
-                async discover(page, id, kind, navigate, gate) {
-                    const { member } = TARGETS.find(target => target.id === id && target.kind === kind);
-                    const progress = (stage, count, step) => reportProgress(member, kind, stage, count, step);
-                    const batch = await scanCoverage(
-                        historyPage(page, id, { navigate, gate, progress, archive, member }, Infinity, kind, true),
-                        { cutoff, until, covered: ranges[member + ":" + kind] || [] });
-                    records.push(...batch.records.map(record => ({ ...record, member, kind })));
-                    batches.push({ member, kind, reason: batch.reason, head: null, count: batch.records.length,
-                        stop: batch.stop, skips: batch.skipReasons, coverage: batch.coverage });
-                    return { issue: batch.issue, skipped: batch.skipped };
-                },
-                interrupt: () => rateLimitedContexts.has(context) ? "rate_limited" : null,
-            });
+            const round = await collectCoverageRound(page, { cutoff, until, ranges, archive, selected, reportProgress });
             if (cancelled) return 1;
             if (round.rows.some(row => row.result === "rate_limited") && !rateLimitedContexts.has(context))
                 console.log(JSON.stringify({ rate_limit: null }));
-            console.log(JSON.stringify({ ...round, records, batches }));
+            console.log(JSON.stringify({ ...round, startupMs }));
             return round.rows.some(row => row.paused > 0) ? 2 : 0;
         }
         const rounds = mode === "verify" ? 2 : 1;

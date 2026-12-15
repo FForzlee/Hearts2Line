@@ -28,7 +28,7 @@ const childSource = [
     "    if mode == 'pause':",
     "        return 'paused', rows_for('login_required')",
     "    if mode == 'partial':",
-    "        return 'failed', (ZERO[0], *rows_for('local_write_failed')[:3])",
+    "        return 'failed', (ZERO[0], *rows_for('local_write_failed')[:1])",
     "    if mode == 'interrupt':",
     "        sleep(60)",
     "    return 'complete', ZERO",
@@ -90,23 +90,22 @@ try {
     await page.locator('[data-sync-state="complete"]').waitFor();
     assert.equal(await page.locator('[data-check-outcome="complete"]').textContent(), "全部完成");
     assert.match(await panel.innerText(), /共新增 0 条，编辑 0 条/);
-    assert.equal(await table.count(), 4);
+    assert.equal(await table.count(), 2);
     const completedAt = await time.getAttribute("datetime");
     assert.match(completedAt, /\+08:00$/);
     await stop(page);
 
     await page.goto(await start("partial"));
     await page.reload();
-    await page.locator('input[name="member"][value="ian"]').check();
     await page.getByRole("searchbox").fill("中文");
     await page.getByRole("button", { name: "搜索", exact: true }).click();
     await panel.getByText("上次检查").waitFor();
     assert.equal(await time.getAttribute("datetime"), completedAt);
-    assert.equal(await table.getByText("已存且无变化").count(), 4);
+    assert.equal(await table.getByText("已存且无变化").count(), 2);
     assert.equal(submissions, 1);
     await button.click();
     await page.locator('[data-check-outcome="partial"]').waitFor();
-    assert.match(await panel.innerText(), /部分完成[\s\S]*已完成 1 \/ 4 个列表/);
+    assert.match(await panel.innerText(), /部分完成[\s\S]*已完成 1 \/ 2 个列表/);
     await panel.locator(".sync-details summary").click();
     await table.getByText("无法写入本地数据库", { exact: true }).waitFor();
     await stop(page);
@@ -116,7 +115,7 @@ try {
     await button.click();
     await page.locator('[data-sync-state="paused"]').waitFor();
     assert.equal(await page.locator('[data-check-outcome="login-paused"]').textContent(), "登录暂停");
-    assert.equal(await table.getByText("本轮未检查").count(), 3);
+    assert.equal(await table.getByText("本轮未检查").count(), 1);
     const paused = await panel.innerText();
     const pausedRows = await table.allTextContents();
     await stop(page);

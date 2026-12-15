@@ -172,7 +172,7 @@ test("identical visible replies without child IDs keep separate repeatable obser
     assert.equal(first.head, null);
 });
 
-test("delayed Stella comments with no Dec 3 activity and password dialog followed by two dated posts", {
+test("delayed Ian comments with no Dec 3 activity and password dialog followed by two dated posts", {
     skip: !process.env.HEARTS2LINE_BROWSER_SMOKE,
 }, async () => {
     const { createRequire } = await import("node:module");
@@ -188,7 +188,7 @@ test("delayed Stella comments with no Dec 3 activity and password dialog followe
         const io = {gate:visibleGate, navigate:async (tab,url) => {navigations++; await tab.goto(url);}};
         const comments = [1,2].map(n => '<div class="profile-comment-item-_-wrap"><a href="/hearts2hearts/artist/1-10/comment/1-20?anchor=2-'+n+'">link</a>'
             + '<span class="profile-comment-item-content-_-date">2026. 12. 02. 09:15</span>'
-            + '<span class="profile-comment-item-content-_-name">Stella</span>'
+            + '<span class="profile-comment-item-content-_-name">Ian</span>'
             + '<span class="profile-comment-item-content-_-text">reply '+n+'</span></div>').join("");
         const posts = '<dialog id="lock"><h2>Post password</h2></dialog>'
             + '<div class="profile-content-post-list-_-item"><div class="post-module-_-footer">'
@@ -196,7 +196,7 @@ test("delayed Stella comments with no Dec 3 activity and password dialog followe
             + [1,2].map(n => '<div class="profile-content-post-list-_-item"><a href="/hearts2hearts/artist/2-'+n+'">link</a>'
                 + '<span class="secret_post">locked</span><span class="avatar-decorator-_-subtitle">2026. 12. 02. 09:1'+(5-n)+'</span></div>').join("");
         await context.route("**/*", route => route.fulfill({contentType:"text/html; charset=utf-8",
-            body:new URL(route.request().url()).search ? '<h2 class="profile-info-description-v2-_-profile_name">Stella</h2>'
+            body:new URL(route.request().url()).search ? '<h2 class="profile-info-description-v2-_-profile_name">Ian</h2>'
                 + '<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",'+JSON.stringify(comments)+'),9000)</script>' : posts}));
         for (const kind of ["comment","post"]) {
             const result = await scanIncrement(historyPage(page,"fixture",io,20,kind,true),kind,null);

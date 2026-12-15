@@ -153,6 +153,7 @@ class CloudState:
         self.snapshot = None
         self.error = None
         self.loading = False
+        self.login_active = False
         self.load_failed = False
         self.closed = False
         self.collector = partial(collector, progress=self._progress, rate_limit=self._rate_limit) if collector is collect_online else collector
@@ -174,6 +175,7 @@ class CloudState:
         self.pending = None
         self.uploading = False
         self.upload_started = 0
+        self.upload_elapsed = None
         self.upload_generation = 0
         self.upload_status = ""
         self.upload_error = ""
@@ -253,8 +255,10 @@ class CloudState:
                 self.loading = False
 
     def start_check(self, generation, selected):
+        if not selected or any(pair not in LIST_ORDER for pair in selected):
+            raise ValueError("Invalid check selection")
         with self.lock:
-            if (self.collector is None or self.closed or self.loading or self.snapshot is None
+            if (self.collector is None or self.closed or self.loading or self.login_active or self.snapshot is None
                     or self.check.state == "running" or generation != self.check.generation
                     or self.pending is not None or self.rate_unreadable or (self.rate_until and self.clock() < self.rate_until)):
                 return
@@ -264,6 +268,7 @@ class CloudState:
             self.progress_at = self.check_started
             self.check = replace(self.check, generation=generation + 1, state="running")
             self.upload_status = self.upload_error = ""
+            self.upload_elapsed = None
             try:
                 Thread(target=self._check, args=(self.snapshot,), daemon=True).start()
             except RuntimeError:
@@ -393,10 +398,17 @@ class CloudState:
                 if self.closed:
                     return
                 original.store.db.backup(staged.db)
-            before, _ = memory_shards(staged)
+            # Empty scans and verified archive hits need validation and coverage
+            # updates but cannot change any shard. Enforce that in SQLite too.
+            read_only = "batches" in report and all(
+                record.get("archive_reuse") is True for record in report["records"])
+            if read_only:
+                staged.db.execute("PRAGMA query_only = ON")
+            else:
+                before = memory_shards(staged)[0]
             state, rows = apply_round(staged, report)
             diagnostics = batch_diagnostics(report)
-            diagnostics = diagnostics or ('',) * 4
+            diagnostics = diagnostics or ('',) * len(LIST_ORDER)
             next_ranges = ranges.copy()
             for batch in report.get("batches", []):
                 pair = batch["member"], batch["kind"]
@@ -406,7 +418,8 @@ class CloudState:
                 if added:
                     key = ":".join(pair)
                     next_ranges[key] = merge_coverage(ranges.get(key, []) + added)
-            change = prepare_change(staged, before, original.entries)
+            if not read_only:
+                change = prepare_change(staged, before, original.entries)
             counts = dict(original.counts)
             if change is not None:
                 for name, query in {
@@ -463,6 +476,7 @@ class CloudState:
             self.upload_started = monotonic()
             self.upload_generation += 1
             self.upload_status, self.upload_error = "pending", ""
+            self.upload_elapsed = None
             try:
                 Thread(target=self._publish, args=(self.snapshot, self.pending),
                        kwargs={"reconcile": True}, daemon=True).start()
@@ -514,6 +528,7 @@ class CloudState:
                 self.error = None
                 self._confirm_marks(manifest_sha)
             self.upload_status, self.upload_error = outcome, detail
+            self.upload_elapsed = max(0, monotonic() - self.upload_started)
             self.uploading = False
 
     def close(self):
@@ -529,7 +544,7 @@ class CloudState:
 
     def request_exit(self, discard_generation=None):
         with self.lock:
-            if self.loading or self.uploading or self.check.state == "running":
+            if self.loading or self.uploading or self.login_active or self.check.state == "running":
                 return "busy", None
             if discard_generation is not None:
                 if self.pending is None or discard_generation != self.upload_generation:
@@ -561,7 +576,7 @@ class CloudState:
             notice = f'<p role="status">{escape(message)}</p>' if message else ""
             if self.error and snap:
                 notice += '<p>继续显示最近一次验证通过的版本。</p>'
-            busy = self.loading or self.uploading or self.check.state == "running"
+            busy = self.loading or self.uploading or self.login_active or self.check.state == "running"
             paused = self.rate_unreadable or (self.rate_until and self.clock() < self.rate_until)
             blocked = busy or self.pending is not None or paused
             disabled = " disabled" if blocked else ""
@@ -572,7 +587,7 @@ class CloudState:
                 controls += '<p role="alert">无法读取限流状态，在线检查已暂停</p>'
             elif paused:
                 local = self.rate_until.astimezone(SINGAPORE).strftime("%Y-%m-%d %H:%M:%S")
-                controls += f'<p role="status">Weverse 限流，四路检查已暂停；最早可在 {local}（UTC+8）刷新页面后手动再次检查。</p>'
+                controls += f'<p role="status">Weverse 限流，检查已暂停；最早可在 {local}（UTC+8）刷新页面后手动再次检查。</p>'
                 if self.rate_write_failed:
                     controls += '<p role="alert">暂停状态未能保存，重启后可能失效。</p>'
             tracking = self.check.state == "running" or self.uploading
@@ -589,6 +604,8 @@ class CloudState:
                 "unconfirmed": "尚未确认已保存 · 本轮内容待上传。",
             }.get(self.upload_status, "")
             if upload:
+                if self.upload_elapsed is not None:
+                    upload += f" 写回核对耗时 {self.upload_elapsed:.2f} 秒。"
                 upload = f'<p role="status">{upload} {escape(self.upload_error)}</p>'
             retained = ""
             if self.pending:

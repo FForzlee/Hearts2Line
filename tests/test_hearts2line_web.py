@@ -41,7 +41,7 @@ def make_fixture(path):
             Event("post", "next-day", publication=Publication(instant=WINDOW_START + timedelta(days=1)),
                   body=Body("complete", "翌日样本")),
         ), (Context("post", "0-100011", body=Body("complete", "已存虚构原帖"), official_url=ROOT),)))
-        store.import_page(stella, Page((
+        store.import_page(ian, Page((
             Event("reply", "no-context", publication=Publication(instant=WINDOW_START + timedelta(seconds=5)),
                   root_post_ref="missing-root", parent_comment_ref="missing-parent",
                   body=Body("unknown")),
@@ -54,7 +54,6 @@ def make_notebook_fixture(path):
     make_fixture(path)
     with closing(Store(path, HOSTS)) as store:
         ian = Scope("weverse", "hearts2hearts", "ian")
-        stella = Scope("weverse", "hearts2hearts", "stella")
 
         def at(day, hour, minute):
             return Publication(instant=WINDOW_START + timedelta(days=day - 1, hours=hour, minutes=minute))
@@ -82,7 +81,7 @@ def make_notebook_fixture(path):
                   body=Body("complete", "独立记录样本")),
         ), (Context("comment", "0-300012", root_post_ref="0-300011",
                     body=Body("complete", "手记是在哪里写的？")),)))
-        store.import_page(stella, Page((
+        store.import_page(ian, Page((
             Event("reply", "notebook-reply", publication=at(3, 19, 42),
                   root_post_ref="0-200011", parent_comment_ref="0-200012",
                   body=Body("complete", "맞아요, 창가에 앉아서 읽었어요! 📖\n中文书签也夹进去了。\nOne page at a time ☁️")),
@@ -112,9 +111,7 @@ def make_notebook_fixture(path):
 def seed_notebook_check(path):
     rows = (
         (1, 0, 0, 0, 0, RESULTS["inserted"]),
-        (0, 0, 1, 0, 0, RESULTS["duplicate"]),
         (0, 0, 0, 0, 1, RESULTS["body_not_found"]),
-        (0, 1, 0, 0, 0, RESULTS["updated"]),
     )
     write_summary(path.with_name(path.name + ".last-check.json"),
                   CheckSummary("paused", datetime(2026, 12, 5, 2, 24, tzinfo=timezone.utc), rows))
@@ -162,10 +159,12 @@ def serve_reading_fixture(path):
             Event("comment", "0-512", publication=at(6, 10), root_post_ref=root,
                   official_url=stella_parent, body=Body("complete", "Stella 已存原评论")),
             Event("comment", "0-521", root_post_ref="0-520", body=Body("complete", "Stella 未存时间的评论")),
+        )))
+        store.import_page(ian, Page((
             Event("reply", "0-516", publication=at(6, 14), root_post_ref=root, parent_comment_ref="0-511",
-                  official_url=ian_parent, body=Body("complete", f"Stella 回复 Ian {LONG_TERM}")),
+                  official_url=ian_parent, body=Body("complete", f"Ian 回复旧评论 {LONG_TERM}")),
             Event("reply", "0-532", publication=at(6, 11), root_post_ref="0-530", parent_comment_ref="0-531",
-                  official_url=partial_parent, body=Body("complete", "Stella 回复部分存档")),
+                  official_url=partial_parent, body=Body("complete", "Ian 回复部分存档")),
         ), (Context("comment", "0-531", "0-530", Body("truncated", "仅存开头\n仅存结尾"),
                     official_url=partial_parent),)))
         store.import_page(fan, Page((
@@ -230,7 +229,7 @@ class ReadingTests(unittest.TestCase):
         self.assertIn('data-total="1"', self.page(q="한글 😺 % _", **options))
         self.assertIn('data-total="0"', self.page(q="%_", **options))
         self.assertIn('data-total="0"', self.page(q="已存虚构原帖"))
-        self.assertIn("没有符合筛选条件的动态", self.page(member="stella", kind="comment"))
+        self.assertEqual(self.page(kind="comment"), self.page(member="stella", kind="comment"))
         self.assertIn("已存虚构原帖", self.page())
         self.assertIn("本地暂无被回复的原评论。", self.page())
         self.assertIn("本地暂无正文", self.page())

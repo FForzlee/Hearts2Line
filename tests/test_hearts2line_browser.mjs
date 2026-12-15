@@ -330,7 +330,7 @@ test("bounded background result preserves the explicit cause of a login pause", 
         });
         assert.equal(rows[0].result, "login_required");
         assert.equal(rows[0].login_evidence, evidence);
-        assert.deepEqual(rows.slice(1).map(row => row.result), Array(3).fill("not_checked"));
+        assert.deepEqual(rows.slice(1).map(row => row.result), Array(1).fill("not_checked"));
     }
 });
 

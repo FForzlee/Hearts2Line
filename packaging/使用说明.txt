@@ -1,0 +1,16 @@
+Hearts2Line V1.0 · Ian 桌面版
+
+适用于 Windows 10/11 x64，需 .NET Framework 4.8、Microsoft Edge WebView2 运行时和 Chrome 或 Edge 浏览器。
+运行 Hearts2Line.exe。便携版需完整解压并保留所有文件。无需自行安装 Python、Node.js 或 Playwright。
+窗口自动跟随显示器缩放。请保留与 EXE 同目录的 Hearts2Line.exe.config，并使用 Windows 默认的高 DPI 兼容性设置。
+若启动时提示 HTTPS 初始化失败，请检查 python 目录中的 ssl.py 和 codex-rejected-cas.pem 是否齐全，必要时重新解压完整便携包。
+
+启动时从 GitHub 加载归档。网络不可用时可重试。只有手动登录、检查动态或打开外部链接时才访问 Weverse。
+首次检查前点击「账号登录」，在专用浏览器登录。看到 Ian 动态后保持窗口打开，回到桌面版点击确定。
+「设置」可更换浏览器、最早检查日期和 GitHub 写入令牌，重启后生效。配置写入令牌后，检查有变化时会自动提交项目归档。
+仅阅读无需令牌。环境变量 HEARTS2LINE_GITHUB_TOKEN 优先于设置。请勿分享凭据、会话或本机数据目录。
+
+程序与个人数据分开存放。默认数据目录为 %LOCALAPPDATA%\Hearts2Line，兼容原有 Chrome 会话和检查进度。
+退出前请先处理未上传的动态。窗口关闭时若检查或上传还在进行，请等待完成后再关闭。
+更新时先退出旧程序，再运行新版安装包，或解压新版便携包到另一目录。不要同时运行桌面版和旧 CMD 服务。
+安装版位于 %LOCALAPPDATA%\Programs\Hearts2Line，每次更新保留旧目录供回退。卸载时退出应用，删除该程序目录和开始菜单中的 Hearts2Line 快捷方式。个人数据目录独立保留。

@@ -25,7 +25,7 @@ class CheckCoverageTest(TestCase):
 
     def test_repeated_checks_use_persisted_ranges_and_call_the_collector(self):
         now = datetime(2026, 12, 6, 10, tzinfo=timezone.utc)
-        selected = (LISTS[0], LISTS[3])
+        selected = (LISTS[0], LISTS[1])
         calls = []
 
         def collect(window, *, selected):
@@ -56,5 +56,5 @@ class CheckCoverageTest(TestCase):
             self.assertEqual(calls[1][0]["ranges"], {
                 ":".join(pair): [[calls[0][0]["cutoff"], calls[0][0]["until"]]] for pair in selected
             })
-            self.assertEqual(set(state._marks(state.snapshot)), {"ian:post", "stella:comment"})
+            self.assertEqual(set(state._marks(state.snapshot)), {"ian:post", "ian:comment"})
             self.assertIsNone(state.pending)

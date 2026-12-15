@@ -211,7 +211,6 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             io.progress?.("card", index);
             const before = page.url();
             const card = activityCards(page, kind).nth(index);
-            const postMinute = incremental && kind === "post" ? await listPostMinute(card) : null;
             const pinned = incremental && await card.evaluate(node => {
                 const marker = '[class*="pinned" i], [class*="pin-badge" i], [aria-label*="pinned" i], [title*="置顶"], [data-pinned="true"]';
                 return node.matches(marker) || Boolean(node.querySelector(marker));
@@ -223,9 +222,14 @@ export function historyPage(page, member, io, pageBudget, kind = "comment", incr
             const listKey = duplicateHint ? null : current[index];
             if (skipDetail?.(window))
                 return { window, identity: position.identity, listKey, covered: true, pinned, batchEnd };
-            const reuse = incremental && (io.archive || io.budget) ? {archive: io.archive, member: io.member, budget: io.budget} : null;
+            const postMinute = incremental && kind === "post" ? await listPostMinute(card) : null;
+            const reuse = incremental && (io.archive || io.budget || io.metrics)
+                ? {archive: io.archive, member: io.member, budget: io.budget, metrics: io.metrics} : null;
+            const priorClicks = io.metrics?.details;
+            const started = io.metrics && performance.now();
             const result = await readActivityCard(page, card, kind, member, io.gate, incremental, reuse)
                 .catch(() => ({ issue: "detail_unavailable" }));
+            if (io.metrics && io.metrics.details > priorClicks) io.metrics.detailMs += performance.now() - started;
             if (result.record && postMinute !== null) result.record.list_minute = postMinute;
             ready = before === page.url();
             const after = await io.gate(page, true);

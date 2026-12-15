@@ -72,7 +72,7 @@ def archive_candidates(store):
     """Only export independently identified records whose required data is present."""
     candidates = {}
     for row in store.db.execute("""SELECT * FROM events WHERE source='weverse' AND community='hearts2hearts'
-                                    AND platform_event_id IS NOT NULL"""):
+                                    AND member_key='ian' AND platform_event_id IS NOT NULL"""):
         key = ':'.join((row['member_key'], row['kind'], row['platform_event_id']))
         candidates[key] = {'complete': False}
         if (row['visibility'] != 'visible' or row['body_status'] != 'complete'
@@ -106,6 +106,8 @@ def archive_candidates(store):
 
 def collect_online(scan_window=None, progress=None, selected=LISTS, *, rate_limit=None, archive=None, worker=collection_worker,
                    clock=monotonic, idle_timeout=COLLECTION_IDLE_SECONDS):
+    if not selected or any(pair not in LISTS for pair in selected):
+        raise ValueError("Invalid check selection")
     with TemporaryDirectory(prefix='hearts2line-check-') as directory:
         path = Path(directory) / 'archive.json'
         path.write_text(json.dumps(archive or {}, ensure_ascii=False), encoding='utf-8')
@@ -183,6 +185,7 @@ def batch_diagnostics(report):
     if "batches" not in report or (batches and not any("stop" in b for b in batches.values())):
         return ()
     notes = []
+    startup = report.get("startupMs")
     for row in report["rows"]:
         batch = batches.get((row["member"], row["kind"]), {})
         counts = batch.get("skips", {})
@@ -192,6 +195,16 @@ def batch_diagnostics(report):
         stop = row["result"] if row["errors"] and row["result"] in RESULTS else batch.get("stop", row["result"])
         coverage = merge_coverage(batch.get("coverage", []))
         note = f"跳过明细：{detail}。停止原因：{REASONS.get(stop, '其他读取异常')}。"
+        metrics = batch.get("metrics")
+        fields = ("lists", "details", "reused", "elapsedMs", "firstLoadMs", "detailMs")
+        if isinstance(metrics, dict) and all(type(metrics.get(k)) is int and 0 <= metrics[k] < 10**10 for k in fields):
+            if type(startup) is int and 0 <= startup < 10**10:
+                note += f"浏览器启动 {startup / 1000:.2f} 秒。"
+                startup = None
+            note += (f"列表加载 {metrics['lists']} 次，详情点击 {metrics['details']} 次，"
+                     f"复用归档 {metrics['reused']} 条。"
+                     f"共 {metrics['elapsedMs'] / 1000:.2f} 秒，首屏 {metrics['firstLoadMs'] / 1000:.2f} 秒，"
+                     f"详情卡片 {metrics['detailMs'] / 1000:.2f} 秒。")
         if coverage:
             epoch = datetime(1970, 1, 1, tzinfo=timezone.utc).astimezone(SINGAPORE)
             spans = "、".join(" 至 ".join(

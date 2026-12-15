@@ -11,7 +11,7 @@ from unittest.mock import patch
 from tests.test_hearts2line_web import make_fixture
 from tests.test_hearts2line_web_sync import SELECTION, call, fixture_server, post, rows_for, wait_state
 
-ZERO = ((0, 0, 1, 0, 0, "已存且无变化"),) * 4
+ZERO = ((0, 0, 1, 0, 0, "已存且无变化"),) * 2
 
 
 class LastCheckTests(unittest.TestCase):
@@ -21,6 +21,17 @@ class LastCheckTests(unittest.TestCase):
         self.path = Path(temporary.name) / "timeline.sqlite"
         self.summary = self.path.with_name("timeline.sqlite.last-check.json")
         make_fixture(self.path)
+
+    def test_legacy_summary_keeps_only_ian_results_and_diagnostics(self):
+        from hearts2line_web_sync import read_summary
+        data = dict(version=1, ended_at="2026-12-01T00:00:00+00:00", state="paused",
+                    rows=[*ZERO, [0, 0, 0, 0, 1, "官方限流"], [0, 0, 0, 0, 0, "本轮未检查"]],
+                    diagnostics=["post", "comment", "old post", "old comment"])
+        self.summary.write_text(json.dumps(data), encoding="utf-8")
+        summary = read_summary(self.summary)
+        self.assertEqual(summary.state, "complete")
+        self.assertEqual(summary.rows, ZERO)
+        self.assertEqual(summary.diagnostics, ("post", "comment"))
 
     def check(self, server):
         origin = "http://" + server.host
@@ -62,8 +73,8 @@ class LastCheckTests(unittest.TestCase):
                 self.assertIn('datetime="2026-12-05T02:07:09+08:00"', page)
                 self.assertIn("全部完成", page)
                 self.assertIn("共新增 0 条，编辑 0 条", page)
-                self.assertEqual(page.count("data-sync-list="), 4)
-                self.assertEqual(page.count("已存且无变化"), 4)
+                self.assertEqual(page.count("data-sync-list="), 2)
+                self.assertEqual(page.count("已存且无变化"), 2)
             self.assertEqual(len(runs), 1)
             self.check(server)
             wait_state(server, "paused")
@@ -72,8 +83,8 @@ class LastCheckTests(unittest.TestCase):
             page = call(server, "GET", SELECTION)[2]
             self.assertIn("登录暂停", page)
             self.assertIn("登录已过期", page)
-            self.assertEqual(page.count("本轮未检查"), 3)
-            self.assertEqual(page.count("<dd>—</dd>"), 15)
+            self.assertEqual(page.count("本轮未检查"), 1)
+            self.assertEqual(page.count("<dd>—</dd>"), 5)
             self.assertNotIn("已存且无变化", page)
         self.assertEqual(len(runs), 2)
         data = json.loads(self.summary.read_text(encoding="utf-8"))
@@ -97,7 +108,7 @@ class LastCheckTests(unittest.TestCase):
             self.assertIn("检查失败", page)
             self.assertIn("新增与编辑合计未取得", page)
             self.assertNotIn("共新增 0 条", page)
-            self.assertEqual(page.count('<p class="list-outcome">未取得结果</p>'), 4)
+            self.assertEqual(page.count('<p class="list-outcome">未取得结果</p>'), 2)
 
         data = json.loads(self.summary.read_text(encoding="utf-8"))
         for payload in (b"{truncated", b"\xff\xff", b"[" * 6000,

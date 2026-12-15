@@ -41,6 +41,45 @@ const postCards = rows => rows.map(([id, label]) => '<div class="profile-content
     '<div class="post-module-_-footer"><button onclick="location.href=\'' +
     postPath(id) + '\'">Comments</button></div></div>').join("");
 
+test("a popup detail and a subsequent in-tab detail each use one click without stale listeners", {
+    skip: !process.env.HEARTS2LINE_BROWSER_SMOKE,
+}, async () => {
+    const { chromium } = createRequire(import.meta.url)(process.env.HEARTS2LINE_PLAYWRIGHT || "playwright");
+    const browser = await chromium.launch({ channel: "chrome", headless: true });
+    try {
+        const context = await browser.newContext({ timezoneId: "Asia/Singapore", serviceWorkers: "block" });
+        const page = await context.newPage();
+        let details = 0;
+        await context.route("**/*", route => {
+            const path = new URL(route.request().url()).pathname;
+            if (path === profile) return route.fulfill({ contentType: "text/html", body: postCards(posts.slice(1, 2)) });
+            if (path !== postPath("1-2")) return route.abort();
+            details++;
+            return route.fulfill({ contentType: "text/html", body: header(date) + viewer("Fixture post") });
+        });
+        await page.goto(origin + profile);
+        const events = ["popup", "framenavigated"];
+        const listeners = () => events.map(event => page.listenerCount(event));
+        const before = listeners();
+        for (const popup of [true, false]) {
+            await page.locator("button").evaluate((button, popup) => {
+                button.onclick = () => window.open("/hearts2hearts/artist/1-2", popup ? "_blank" : "_self");
+            }, popup);
+            const metrics = { details: 0 };
+            const result = await readActivityCard(page, activityCards(page, "post").first(),
+                "post", "fixture-member", visibleGate, true, { metrics });
+            assert.equal(result.record.body, "Fixture post");
+            assert.equal(metrics.details, 1);
+            assert.equal(context.pages().length, 1);
+            assert.equal(page.url(), origin + (popup ? profile : postPath("1-2")));
+            assert.deepEqual(listeners(), before);
+        }
+        assert.equal(details, 2);
+    } finally {
+        await browser.close();
+    }
+});
+
 const roundTrip = String.raw`
 from contextlib import closing
 import json

@@ -59,11 +59,10 @@ try {
     await first.getByRole("link", { name: "下一页" }).click();
     await first.goto(address);
     await first.locator(".more-filters summary").click();
-    await first.locator('input[name="member"][value="ian"]').check();
     await first.locator('input[name="kind"][value="post"]').check();
     await first.getByRole("searchbox").fill("中文");
     await Promise.all([
-        first.waitForURL(url => url.searchParams.get("member") === "ian"),
+        first.waitForURL(url => url.searchParams.get("kind") === "post"),
         first.getByRole("button", { name: "应用筛选" }).click(),
     ]);
     const selected = first.url();
@@ -98,17 +97,17 @@ try {
     for (const page of [first, second]) {
         await page.locator('[data-sync-state="complete"]').waitFor();
         const search = new URL(page.url()).searchParams;
-        assert.equal(search.get("member"), "ian");
+        assert.equal(search.get("member"), null);
         assert.equal(search.get("kind"), "post");
         assert.equal(search.get("q"), "中文");
         assert.equal(await page.locator("[data-total]").getAttribute("data-total"), "2");
         assert.equal(await page.getByRole("searchbox").inputValue(), "中文");
-        assert.equal(await page.locator('[name="member"]:checked').inputValue(), "ian");
+        assert.equal(await page.locator('[name="member"]').count(), 0);
         assert.equal(await page.locator('[data-check-outcome="complete"]').textContent(), "全部完成");
         const rows = page.locator("[data-sync-list]");
         assert.equal(await rows.first().isVisible(), page === first);
         if (page === second) await page.locator(".sync-details summary").click();
-        assert.equal(await rows.count(), 4);
+        assert.equal(await rows.count(), 2);
         assert.equal(await rows.last().isVisible(), true);
     }
     await assertLayout(first, 1280);

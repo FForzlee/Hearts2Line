@@ -25,7 +25,7 @@ class RateLimitTest(unittest.TestCase):
                     if problem == 'permission' and file == path:
                         raise PermissionError('fixture')
                     return real_read(file, *args, **kwargs)
-                for pair in (('ian','post'), ('ian','comment'), ('stella','post'), ('stella','comment')):
+                for pair in (('ian','post'), ('ian','comment')):
                     with patch.object(Path, 'read_text', read):
                         state = CloudState(None, collector=collect_online, summary_path=summary)
                     state.snapshot = SimpleNamespace(store=object(), version='fixture')
@@ -70,7 +70,7 @@ class RateLimitTest(unittest.TestCase):
             restarted = CloudState(None, collector=collect_online, summary_path=state.summary_path, clock=lambda: now)
             restarted.snapshot = object()
             with patch('hearts2line_cloud.Thread') as thread, patch('hearts2line_cloud_sync.browser_command') as browser:
-                restarted.start_check(0, (("stella", "comment"),))
+                restarted.start_check(0, (("ian", "comment"),))
                 thread.assert_not_called()
                 browser.assert_not_called()
 
@@ -94,7 +94,7 @@ class RateLimitTest(unittest.TestCase):
             second = CloudState(None, collector=collect_online, summary_path=path, clock=lambda: now[0])
             second.snapshot = object()
             with patch("hearts2line_cloud.Thread") as thread, patch("hearts2line_cloud_sync.browser_command") as browser:
-                second.start_check(0, (("stella", "comment"),))
+                second.start_check(0, (("ian", "comment"),))
                 thread.assert_not_called()
                 browser.assert_not_called()
             self.assertEqual(calls, [])
@@ -108,7 +108,7 @@ class RateLimitTest(unittest.TestCase):
             self.assertIn('fictional archive', page)
             now[0] += timedelta(seconds=120)
             with patch("hearts2line_cloud.Thread") as thread:
-                second.start_check(0, (("stella", "comment"),))
+                second.start_check(0, (("ian", "comment"),))
                 thread.return_value.start.assert_called_once()
 
 

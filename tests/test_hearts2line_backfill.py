@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from unittest.mock import patch
 from hearts2line_backfill import inventory, save_batch, state
 from hearts2line_data import Store
 from hearts2line_sync import HOST, MEMBERS, account_scope
@@ -46,7 +47,7 @@ class BoundedWriteTests(unittest.TestCase):
             )
             self.assertEqual(len({x["id"] for x in inventory(store)}), 2)
 
-    def test_failed_list_and_stale_compare_cannot_overwrite_four_list_progress(self):
+    def test_failed_list_and_stale_compare_cannot_overwrite_two_list_progress(self):
         targets = [(member, kind) for member in MEMBERS for kind in ("post", "comment")]
         with closing(Store(self.path, {"weverse": HOST})) as store:
             for i, (member, kind) in enumerate(targets):
@@ -59,7 +60,7 @@ class BoundedWriteTests(unittest.TestCase):
             self.assertEqual(got[0]["last_success"], before[0]["last_success"])
             with self.assertRaisesRegex(ValueError, "Checkpoint moved"):
                 save_batch(store, batch("ian", "post", [record("ian", "post", 3000)]))
-            self.assertEqual(len(inventory(store)), 4)
+            self.assertEqual(len(inventory(store)), 2)
 
     def test_error_after_first_upsert_rolls_back_that_batch_and_its_edge(self):
         seed = batch("ian", "post", [record("ian", "post", 42)])
@@ -67,7 +68,8 @@ class BoundedWriteTests(unittest.TestCase):
             save_batch(store, seed)
             # The second ID already belongs to a different member. SQLite must roll back
             # the first upsert from this batch and leave the committed edge in place.
-            save_batch(store, batch("stella", "post", [record("stella", "post", 44)]))
+            with patch.dict(MEMBERS, stella=("Stella", "legacy")):
+                save_batch(store, batch("stella", "post", [record("stella", "post", 44)]))
             bad = batch("ian", "post", [record("ian", "post", 43), record("ian", "post", 44)], seed["cursor"], 2)
             with self.assertRaisesRegex(ValueError, "another type or member"):
                 save_batch(store, bad)
@@ -76,16 +78,16 @@ class BoundedWriteTests(unittest.TestCase):
 
 
     def test_gap_history_remains_separate_and_is_not_erased_by_pause(self):
-        first = batch("stella", "comment", [record("stella", "comment", 100)])
+        first = batch("ian", "comment", [record("ian", "comment", 100)])
         first["gaps"] = {"unidentified_reply": 2}
         with closing(Store(self.path, {"weverse": HOST})) as store:
             save_batch(store, first)
-            second = batch("stella", "comment", [record("stella", "comment", 101)], first["cursor"], 2)
+            second = batch("ian", "comment", [record("ian", "comment", 101)], first["cursor"], 2)
             second["gaps"] = {"restricted": 1}
             save_batch(store, second)
-            before = state(store, account_scope("stella"), "comment")
-            save_batch(store, dict(member="stella", kind="comment", pause="account_verification"))
-            after = state(store, account_scope("stella"), "comment")
+            before = state(store, account_scope("ian"), "comment")
+            save_batch(store, dict(member="ian", kind="comment", pause="account_verification"))
+            after = state(store, account_scope("ian"), "comment")
             self.assertEqual(before["cursor"], after["cursor"])
             self.assertEqual(after["gaps"], {
                 "first": {"unidentified_reply": 2}, "second": {"restricted": 1},
@@ -94,7 +96,7 @@ class BoundedWriteTests(unittest.TestCase):
 
 
     def test_continuous_and_reopened_branches_match_id_sets(self):
-        members = [("ian", "post"), ("ian", "comment"), ("stella", "post"), ("stella", "comment")]
+        members = [("ian", "post"), ("ian", "comment")]
         resume_path = self.path.with_name("interrupted.sqlite")
         with closing(Store(self.path, {"weverse": HOST})) as continuous:
             for i, (member, kind) in enumerate(members):
@@ -112,6 +114,6 @@ class BoundedWriteTests(unittest.TestCase):
                 save_batch(resumed, batch(member, kind, [record(member, kind, i * 10 + 2)], edge, 2))
             result = {(row["member"], row["kind"], row["id"]) for row in inventory(resumed)}
         self.assertEqual(result, expected)
-        self.assertEqual(len(result), 8)
+        self.assertEqual(len(result), 4)
 
 

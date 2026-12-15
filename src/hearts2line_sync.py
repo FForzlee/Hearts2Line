@@ -15,7 +15,6 @@ HOST = "weverse.io"
 COMMUNITY = "hearts2hearts"
 MEMBERS = {
     "ian": ("Ian", "323e5fb7513e03f04089ed74409c5ba3"),
-    "stella": ("Stella", "0691cff43923e824d411f2d5f22d692e"),
 }
 ROUTE = re.compile(r"/hearts2hearts/(artist|fanpost)/([0-9]+-[0-9]+)(?:/comment/([0-9]+-[0-9]+))?")
 LIST_KEYS = {"post": "phase2a-posts", "comment": "phase2a-comments", "reply": "phase2a-reply-review"}
@@ -170,11 +169,11 @@ def history(store):
     confirmed = [
         dict(member=row["member_key"], kind=row["kind"], day=row["observed_date"],
              body_available=bool(row["body_text"]), root=row["root_post_ref"], url=row["official_url"])
-        for row in store.timeline(limit=100) if row["source"] == "weverse" and row["community"] == COMMUNITY
+        for row in store.timeline(member_key="ian", limit=100) if row["source"] == "weverse" and row["community"] == COMMUNITY
     ]
     pending = [
         dict(member=row["member_key"], parent=row["parent_comment_ref"], thread_url=row["official_url"])
-        for row in store.pending() if row["source"] == "weverse" and row["kind"] == "reply"
+        for row in store.pending() if row["member_key"] == "ian" and row["source"] == "weverse" and row["kind"] == "reply"
     ]
     return {"confirmed": confirmed, "pending": pending}
 
@@ -189,7 +188,7 @@ def main():
             print("此数据目录还没有已保存的历史。")
             return
         with closing(Store(args.database, {"weverse": HOST}, read_only=True)) as store:
-            rows = store.timeline(source="weverse", community=COMMUNITY, subscribed_only=False, limit=100)
+            rows = store.timeline(member_key="ian", source="weverse", community=COMMUNITY, subscribed_only=False, limit=100)
             for row in rows:
                 day = row["observed_date"] or row["published_at_utc"] or ""
                 body = row["body_text"] or "〔无可显示正文〕"
