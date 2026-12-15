@@ -33,7 +33,16 @@
 
 ## 从源码运行与构建
 
-根目录 `Hearts2Line.cmd` 优先启动 `dist/Hearts2Line.exe`，其次是文件夹版，只有源码时使用浏览器版。备用入口为 `scripts/reader.cmd` 和 `scripts/账号登录.cmd`。程序和网页资源位于 [src](./src/)，测试位于 [tests](./tests/)，Windows 打包工具位于 [packaging](./packaging/)。
+本机项目根目录有两个快捷方式。它们包含本机路径，不随源码分发。移动项目后可重新指定目标。每次只需打开其中一个。
+
+| 快捷方式 | 启动目标 | 用途 |
+| --- | --- | --- |
+| Hearts2Line 桌面版 | `dist/Hearts2Line.exe` | 直接运行单文件版 |
+| Hearts2Line 网页版 | `scripts/reader.cmd` | 直接在默认浏览器中打开阅读页，需要本机 Python 环境 |
+
+备用脚本 `scripts/Hearts2Line.cmd` 优先启动单文件版，文件缺失时依次尝试文件夹版、网页版。网页版可用 `scripts/账号登录.cmd` 登录。
+
+程序和网页资源位于 [src](./src/)，测试位于 [tests](./tests/)，Windows 打包工具位于 [packaging](./packaging/)。
 
 构建需要 .NET Framework 4.8 的 x64 C# 编译器、Python 3.12 x64、Pillow 以及与 Python 目录同级的 Node.js 24.24.0 和 Playwright 1.62.1。下列 PowerShell 示例使用本项目的 Codex 运行时目录布局。首次构建会下载并校验 WebView2 SDK 和 Node.js 许可证。构建前请退出桌面版。
 
