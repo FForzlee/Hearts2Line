@@ -1,12 +1,12 @@
-# Hearts2Line V1.0
+# Hearts2Line
 
 在 Windows 上阅读 Hearts2Hearts 成员 **Ian** 的 Weverse 帖子、评论和回复。支持原文搜索、按日期和类型筛选、按天折叠，以及浅色、深色和跟随系统三种主题。
 
-**[下载单文件版 Hearts2Line.exe](https://github.com/FForzlee/Hearts2Line/releases/download/v1.0/Hearts2Line.exe)** · [查看发布说明和 SHA-256](https://github.com/FForzlee/Hearts2Line/releases/tag/v1.0)
+本仓库用于个人项目的源码备份和版本管理，同时保存程序读取和写回的[动态归档](./archive/)。仓库目前公开，任何人都能查看源码和归档。桌面程序仅在本地构建，仓库不提供 EXE 下载。
 
-## 快速开始
+## 本地使用
 
-1. 在 Windows 10 或 11 x64 上双击 `Hearts2Line.exe`。首次运行会自动展开依赖，后续启动复用缓存。无需安装 Python、Node.js 或 Playwright。程序尚未签名，建议从本仓库的 Releases 下载并核对校验值。
+1. 在 Windows 10 或 11 x64 上双击本地的 `dist/Hearts2Line.exe`。已有单文件版可继续使用。只有源码时，请先按[构建说明](#从源码运行与构建)生成程序。单文件版已包含 Python、Node.js 和 Playwright，首次运行自动展开依赖，后续启动复用缓存。
 2. 启动后程序从 GitHub 加载归档到内存。只阅读无需登录或令牌。加载失败时检查网络，再点「重试加载」。
 3. 需要检查新动态时，先点「账号登录」。在专用 Chrome 或 Edge 窗口完成登录，看到 Ian 动态后保持窗口打开，回到程序点确定保存会话。
 4. 展开「检查新动态」，勾选帖子和评论（含回复），手动开始检查。两项默认全选，依次执行。按日期或关键词浏览已保存内容不会触发采集。
@@ -57,6 +57,6 @@ $env:HEARTS2LINE_BROWSER_SMOKE = '1'
 & $env:HEARTS2LINE_PYTHON -B packaging/verify.py
 ```
 
-构建输出位于 `dist/`。离线验收使用临时资料模拟登录、检查和写回，覆盖高 DPI、首次展开、缓存复用、损坏修复和退出。请勿将个人配置、令牌或本机登录资料加入发布文件。
+构建输出位于 `dist/`。离线验收使用临时资料模拟登录、检查和写回，覆盖高 DPI、首次展开、缓存复用、损坏修复和退出。请勿将个人配置、令牌或本机登录资料提交到仓库。
 
 本项目为非官方工具，请遵守平台使用规则并尊重内容权利。
